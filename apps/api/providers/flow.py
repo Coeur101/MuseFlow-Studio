@@ -19,8 +19,10 @@ OMNI = "gemini-omni-1.2-flash"
 MODEL = {"id": OMNI, "object": "model", "owned_by": "google-flow",
          "description": "Google Flow · Omni Flash 1.2", "ratios": ["9:16", "16:9"],
          "resolutions": ["360p", "720p"], "min_seconds": 3, "max_seconds": 15}
-HOME = "https://labs.google/fx/tools/flow"
-PROJECT = re.compile(r"https://labs\.google/fx/(?:[a-zA-Z-]+/)?tools/flow/project/[a-zA-Z0-9_-]+/?")
+HOME = "https://flow.google.com/"
+PROJECT = re.compile(
+    r"https://(?:flow\.google\.com/(?:[a-zA-Z-]+/)?project|labs\.google/fx/(?:[a-zA-Z-]+/)?tools/flow/project)/[a-zA-Z0-9_-]+(?:/.*)?"
+)
 TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "video/mp4": ".mp4"}
 
 
@@ -314,7 +316,7 @@ class FlowProvider:
                     url = page.url.split("?")[0].split("#")[0]
                     if not PROJECT.fullmatch(url):
                         self._disconnect_cdp()
-                        raise RuntimeError("请先进入 Google Flow 项目首页，再绑定")
+                        raise RuntimeError("请先在浏览器中点击“新建项目”或点进一个具体项目（网址含 /project/），再点击绑定")
                     self.project = url
                     self.automatic = cmd[1]
                     body = page.locator("body").inner_text()
@@ -343,7 +345,8 @@ class FlowProvider:
             self.store.update_task(tid, status="processing", progress=progress, stage=message)
         report(10, "正在准备 Google Flow 素材")
         page = self._page()
-        if page.url.split("?")[0].split("#")[0] != project:
+        clean_url = page.url.split("?")[0].split("#")[0].rstrip("/")
+        if clean_url != project.rstrip("/") and not clean_url.startswith(project.rstrip("/") + "/"):
             raise RuntimeError("当前项目已改变，请返回绑定的 Flow 项目后重试")
         page.bring_to_front()
         editor = page.locator('[contenteditable="true"]:visible, textarea:visible')

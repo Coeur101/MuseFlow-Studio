@@ -153,13 +153,21 @@ class VideoTests(unittest.TestCase):
             self.assertIn("--remote-debugging-port=19999", cmd)
             self.assertIn("--remote-debugging-address=127.0.0.1", cmd)
             self.assertIn(f"--user-data-dir={service.root / 'browser'}", cmd)
-            self.assertEqual(cmd[-1], "https://labs.google/fx/tools/flow")
+            self.assertEqual(cmd[-1], "https://flow.google.com/")
             for forbidden in ("--enable-automation", "--remote-debugging-pipe", "--no-sandbox", "--disable-sync", "--disable-extensions"):
                 self.assertNotIn(forbidden, cmd)
 
+    def test_flow_project_url_matches_new_and_legacy_domains(self):
+        from providers.flow import PROJECT
+        self.assertIsNotNone(PROJECT.fullmatch("https://flow.google.com/project/9d064932-303f-47ee-a2e6-f65a10ddf87f"))
+        self.assertIsNotNone(PROJECT.fullmatch("https://flow.google.com/project/9d064932-303f-47ee-a2e6-f65a10ddf87f/"))
+        self.assertIsNotNone(PROJECT.fullmatch("https://labs.google/fx/tools/flow/project/abc_123"))
+        self.assertIsNone(PROJECT.fullmatch("https://flow.google.com/"))
+        self.assertIsNone(PROJECT.fullmatch("https://flow.google.com/academy"))
+
     def test_flow_native_browser_open_and_lazy_cdp(self):
         from config import Config
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
             cfg = Config(base_dir=root)
             cfg.ensure_dirs()
             service = app.FlowProvider(cfg, app.store)
@@ -177,8 +185,6 @@ class VideoTests(unittest.TestCase):
                 self.assertFalse(page.evaluate("navigator.webdriver"))
             finally:
                 service._close_browser()
-                if service.proc and service.proc.poll() is None:
-                    service.proc.terminate()
-                    service.proc.wait(timeout=5)
+                self.assertIsNone(service.proc)
 
 
