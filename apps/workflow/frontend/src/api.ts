@@ -4,6 +4,9 @@ import type {
   CliInfo,
   DirectorMessage,
   DirectorPlan,
+  ExpressionMotionCombo,
+  ExpressionMotionItem,
+  ExpressionMotionSynthesis,
   GachaBatch,
   LegacyJob,
   MuseCloudDoc,
@@ -14,6 +17,8 @@ import type {
   PromptTemplatesBundle,
   SettingsConfig,
   StylePresetsBundle,
+  VideoPluginInfo,
+  ViralBreakdown,
   WorkflowPreset,
   WorkflowRun,
 } from './types'
@@ -64,6 +69,28 @@ export const api = {
     from_node_id?: string
     base_run_id?: string
   }) => req<{ ok: boolean; run: WorkflowRun }>('/api/workflows/run', { method: 'POST', body: JSON.stringify(body) }),
+  runWorkflowGacha: (
+    workflowId: string,
+    body?: {
+      nodes?: any[]
+      edges?: any[]
+      workflow_name?: string
+      count?: number
+      costume_refs?: PoseGalleryItem[]
+      pose_refs?: PoseGalleryItem[]
+      motion_ids?: string[]
+      cli_provider?: string
+      dry_run?: boolean
+      prompt_engine?: string
+      idea?: string
+      video_model?: string
+      video_resolution?: string
+    },
+  ) =>
+    req<{ ok: boolean; batch: GachaBatch }>(`/api/workflows/${encodeURIComponent(workflowId)}/gacha`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
   listRuns: () => req<{ ok: boolean; runs: WorkflowRun[] }>('/api/workflows/runs'),
   getRun: (runId: string) => req<{ ok: boolean; run: WorkflowRun }>(`/api/workflows/runs/${encodeURIComponent(runId)}`),
   cancelRun: (runId: string) =>
@@ -74,8 +101,6 @@ export const api = {
   getGachaBatch: (batchId: string) =>
     req<{ ok: boolean; batch: GachaBatch }>(`/api/gacha/batches/${encodeURIComponent(batchId)}`),
   startGachaBatch: (body: {
-    video_model?: string
-    video_resolution?: string
     mode: 'exact_replica' | 'similar_type'
     face_only?: boolean
     character_id: string
@@ -90,6 +115,10 @@ export const api = {
     overrides?: Record<string, any>
     costume_refs?: PoseGalleryItem[]
     pose_refs?: PoseGalleryItem[]
+    motion_ids?: string[]
+    cli_provider?: string
+    video_model?: string
+    video_resolution?: string
   }) => req<{ ok: boolean; batch: GachaBatch }>('/api/gacha/batches', { method: 'POST', body: JSON.stringify(body) }),
   cancelGachaBatch: (batchId: string) =>
     req<{ ok: boolean }>(`/api/gacha/batches/${encodeURIComponent(batchId)}/cancel`, { method: 'POST', body: '{}' }),
@@ -104,13 +133,13 @@ export const api = {
       { method: 'POST', body: '{}' },
     ),
 
-  // Visual Pose / Costume / Character Reference Gallery (ai-pose-gallery-zh SFW)
+  // Visual Pose & Costume Reference Gallery (SFW only, zero preset character cards)
   poseGalleryStats: () =>
-    req<{ ok: boolean; stats: { costume: number; pose: number; character: number; local_repo_enabled: boolean } }>(
+    req<{ ok: boolean; stats: { costume: number; pose: number; local_repo_enabled: boolean } }>(
       '/api/pose-gallery/stats',
     ),
   searchPoseGallery: (params: {
-    kind: 'costume' | 'pose' | 'character'
+    kind: 'costume' | 'pose'
     q?: string
     category?: string
     page?: number
@@ -124,7 +153,7 @@ export const api = {
     if (params.page_size) qs.set('page_size', String(params.page_size))
     return req<{
       ok: boolean
-      kind: 'costume' | 'pose' | 'character'
+      kind: 'costume' | 'pose'
       items: PoseGalleryItem[]
       total: number
       page: number
@@ -132,11 +161,69 @@ export const api = {
       categories: { name: string; count: number }[]
     }>(`/api/pose-gallery/search?${qs.toString()}`)
   },
-  importGalleryCharacter: (id: string) =>
-    req<{ ok: boolean; character: CharacterModel }>('/api/pose-gallery/import-character', {
+
+  // Hot-Pluggable Video Processing Plugins
+  listPlugins: () => req<{ ok: boolean; plugins: VideoPluginInfo[]; plugins_dir: string }>('/api/plugins'),
+  reloadPlugins: () =>
+    req<{ ok: boolean; plugins: VideoPluginInfo[]; plugins_dir: string }>('/api/plugins/reload', {
       method: 'POST',
-      body: JSON.stringify({ id }),
+      body: '{}',
     }),
+  updatePlugin: (pluginId: string, body: { enabled?: boolean; config?: Record<string, any> }) =>
+    req<{ ok: boolean; plugin: VideoPluginInfo; plugins: VideoPluginInfo[] }>(
+      `/api/plugins/${encodeURIComponent(pluginId)}`,
+      { method: 'PATCH', body: JSON.stringify(body) },
+    ),
+
+  // Dynamic Expression-Action Motion Library & Timeline Synthesizer
+  listExpressionMotions: () =>
+    req<{
+      ok: boolean
+      items: ExpressionMotionItem[]
+      categories: { name: string; count: number }[]
+      combos: ExpressionMotionCombo[]
+      total: number
+    }>('/api/expression-motions'),
+  synthesizeExpressionMotions: (body: { motion_ids: string[]; duration?: number; vivacity_level?: string }) =>
+    req<{ ok: boolean; items: ExpressionMotionItem[] } & ExpressionMotionSynthesis>(
+      '/api/expression-motions/synthesize',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  uploadExpressionMotionVideo: (body: {
+    name: string
+    filename: string
+    data_url: string
+    beat_arc_zh?: string
+    tags?: string[]
+  }) =>
+    req<{
+      ok: boolean
+      item: ExpressionMotionItem
+      items: ExpressionMotionItem[]
+      categories: { name: string; count: number }[]
+      combos: ExpressionMotionCombo[]
+    }>('/api/expression-motions/upload', { method: 'POST', body: JSON.stringify(body) }),
+  clipCandidateToExpressionMotion: (body: {
+    candidate_id: string
+    name?: string
+    start_sec?: number
+    duration_sec?: number
+    beat_arc_zh?: string
+  }) =>
+    req<{
+      ok: boolean
+      item: ExpressionMotionItem
+      items: ExpressionMotionItem[]
+      categories: { name: string; count: number }[]
+      combos: ExpressionMotionCombo[]
+    }>('/api/expression-motions/clip-candidate', { method: 'POST', body: JSON.stringify(body) }),
+  deleteExpressionMotion: (id: string) =>
+    req<{
+      ok: boolean
+      items: ExpressionMotionItem[]
+      categories: { name: string; count: number }[]
+      combos: ExpressionMotionCombo[]
+    }>(`/api/expression-motions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // Conversational AI Workflow Director
   getDirectorHistory: () => req<{ ok: boolean; messages: DirectorMessage[] }>('/api/director/history'),
@@ -147,6 +234,10 @@ export const api = {
     candidate_id?: string
     costume_ref_ids?: string[]
     pose_ref_ids?: string[]
+    motion_ids?: string[]
+    cli_provider?: string
+    video_model?: string
+    video_resolution?: string
     auto_launch?: boolean
     use_cli?: boolean
   }) =>
@@ -155,6 +246,7 @@ export const api = {
       user_message: DirectorMessage
       assistant_message: DirectorMessage
       plan: DirectorPlan
+      workflow: WorkflowPreset | null
       recommended_costumes: PoseGalleryItem[]
       recommended_poses: PoseGalleryItem[]
       batch: GachaBatch | null
@@ -199,6 +291,11 @@ export const api = {
     }),
   deleteCandidate: (id: string) =>
     req<{ ok: boolean }>(`/api/candidates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  analyzeCandidate: (id: string, force = false) =>
+    req<{ ok: boolean; cached: boolean; breakdown: ViralBreakdown }>(
+      `/api/candidates/${encodeURIComponent(id)}/analyze`,
+      { method: 'POST', body: JSON.stringify({ force }) },
+    ),
 
   // Muse Cloud Docs & Videos
   listMuseDocs: (refresh = false) =>
@@ -267,6 +364,11 @@ export const api = {
 
   // Outputs & Assets
   listOutputs: () => req<{ ok: boolean; outputs: OutputAsset[]; total: number }>('/api/outputs'),
+  stripOutputC2pa: (assetId: string) =>
+    req<{ ok: boolean; asset: OutputAsset; c2pa_report: { summary_zh: string; after?: { clean: boolean } } }>(
+      `/api/outputs/${encodeURIComponent(assetId)}/strip-c2pa`,
+      { method: 'POST', body: '{}' },
+    ),
   listAssets: () => req<{ assets: OutputAsset[]; updated_at: string }>('/api/assets'),
 
   // Pitfalls
@@ -283,14 +385,21 @@ export const api = {
   getSettings: () => req<SettingsConfig>('/api/settings'),
   saveSettings: (body: Record<string, any>) =>
     req<{ ok: boolean }>('/api/settings', { method: 'POST', body: JSON.stringify(body) }),
-  detectClis: () => req<{ ok: boolean; clis: CliInfo[] }>('/api/cli/detect'),
+  detectClis: (refresh = false) =>
+    req<{ ok: boolean; clis: CliInfo[] }>(`/api/cli/detect?refresh=${refresh ? 1 : 0}`),
   cliStatus: () => req<{ ok: boolean; version: string; resolved: string; cli_kind: string; error?: string }>('/api/gemini/status'),
   testCli: (gemini_cli_bin: string) =>
     req<{ ok: boolean; version: string; resolved: string; cli_kind: string; error?: string }>('/api/gemini/test', {
       method: 'POST',
       body: JSON.stringify({ gemini_cli_bin }),
     }),
-  listModels: () => req<{ models: { id: string; label: string }[] }>('/api/gemini/models'),
+  listModels: (cliBin?: string, cliProvider?: string) => {
+    const qs = new URLSearchParams()
+    if (cliBin) qs.set('cli_bin', cliBin)
+    if (cliProvider) qs.set('cli_provider', cliProvider)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return req<{ models: { id: string; label: string }[] }>(`/api/gemini/models${suffix}`)
+  },
   museStatus: () => req<{ ok: boolean; accounts?: any[]; stats?: any; error?: string }>('/api/muse/status'),
 
   // Legacy Jobs (still visible & runnable via local model QA only!)

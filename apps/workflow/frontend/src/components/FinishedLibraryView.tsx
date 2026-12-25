@@ -39,6 +39,20 @@ export function FinishedLibraryView({
   const [selectedCategory, setSelectedCategory] = useState('ALL')
   const [syncingName, setSyncingName] = useState<string | null>(null)
   const [pullingName, setPullingName] = useState<string | null>(null)
+  const [strippingId, setStrippingId] = useState<string | null>(null)
+
+  const handleStripC2pa = async (a: OutputAsset) => {
+    setStrippingId(a.id)
+    try {
+      const res = await api.stripOutputC2pa(a.id)
+      onToast(`${a.filename}：${res.c2pa_report?.summary_zh || '已清除 C2PA（0 残留）'}`)
+      await onRefreshOutputs()
+    } catch (err: any) {
+      onToast(err.message || '清除 C2PA 失败', true)
+    } finally {
+      setStrippingId(null)
+    }
+  }
 
   const filteredMuse = useMemo(() => {
     if (selectedCategory === 'ALL') return museVideos
@@ -216,6 +230,16 @@ export function FinishedLibraryView({
                         <Download className="w-3.5 h-3.5" />
                         下载 MP4
                       </a>
+                      <button
+                        type="button"
+                        disabled={strippingId === a.id}
+                        onClick={() => handleStripC2pa(a)}
+                        title="无损清除 C2PA / JUMBF / XMP / SEI 溯源凭证并回读验证 0 残留"
+                        className="cursor-pointer inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-foreground text-xs font-medium transition-colors"
+                      >
+                        {strippingId === a.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-success" />}
+                        清 C2PA
+                      </button>
                     </div>
                   </div>
                 </div>

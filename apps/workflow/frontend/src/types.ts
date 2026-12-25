@@ -61,6 +61,74 @@ export interface WorkflowRun {
   updated_at: string
 }
 
+export interface ViralShotRow {
+  shot_no: string
+  time_range: string
+  framing_angle: string
+  camera_move_transition: string
+  visual_action: string
+  caption_or_voiceover: string
+  retention_role: string
+}
+
+export interface ViralBreakdown {
+  skill: string
+  analyzed_at: string
+  forensics: {
+    stream?: Record<string, any>
+    scenes?: {
+      shot_count?: number
+      avg_shot_length_sec?: number
+      pacing_style?: string
+      cut_timestamps?: number[]
+      shot_segments?: Record<string, any>[]
+    }
+    audio?: {
+      peak_timestamps?: number[]
+      quiet_timestamps?: number[]
+      mean_rms_db?: number
+      max_rms_db?: number
+    }
+  }
+  analysis: {
+    summary_zh: string
+    genre_positioning: {
+      track: string
+      target_audience: string
+      emotional_value: string
+      viral_drivers: string[]
+    }
+    hook_3s: {
+      visual_hook: string
+      text_hook: string
+      audio_hook: string
+      stop_scroll_reason: string
+    }
+    camera_cinematography: {
+      shot_size_progression: string
+      camera_angles: string
+      camera_movements: string
+      lighting_and_color: string
+      visual_texture: string
+    }
+    shot_script: ViralShotRow[]
+    editing_and_audio_pacing: {
+      cut_rhythm_summary: string
+      beat_sync_points: string[]
+      captions_detected: string
+    }
+    remix_formula: {
+      keep_invariants: string[]
+      swap_variables: string[]
+      adaptation_ideas: { title: string; angle: string; opening_hook: string; script_outline: string }[]
+      director_brief_zh: string
+    }
+  }
+  markdown_report: string
+  keyframes_url?: string
+  timeline_url?: string
+}
+
 export interface Candidate {
   id: string
   source: string
@@ -78,6 +146,7 @@ export interface Candidate {
   sheet_path: string
   video_url: string
   sheet_url: string
+  breakdown?: ViralBreakdown | null
   error: string
   created_at: string
 }
@@ -210,8 +279,8 @@ export interface PitfallEntry {
 }
 
 export interface SettingsConfig {
-  managed?: boolean
   muse2api_base_url: string
+  managed?: boolean
   has_api_key: boolean
   masked_key: string
   gemini_cli_bin: string
@@ -299,6 +368,9 @@ export interface GachaCard {
 
 export interface GachaBatch {
   id: string
+  workflow_id?: string
+  workflow_name?: string
+  workflow_node_labels?: string[]
   mode: 'exact_replica' | 'similar_type'
   face_only: boolean
   character_id: string
@@ -322,7 +394,7 @@ export interface GachaBatch {
 export interface PoseGalleryItem {
   id: string
   raw_id: string
-  kind: 'costume' | 'pose' | 'character'
+  kind: 'costume' | 'pose'
   title: string
   category: string
   tags: string[]
@@ -334,6 +406,62 @@ export interface PoseGalleryItem {
   img_url: string
 }
 
+export interface VideoPluginInfo {
+  id: string
+  name: string
+  stage: string
+  stage_label: string
+  version: string
+  description: string
+  builtin: boolean
+  locked_enabled: boolean
+  enabled: boolean
+  config: Record<string, any>
+  default_config: Record<string, any>
+  file: string
+  filename: string
+  loaded_at?: string
+  error?: string
+}
+
+export interface ExpressionMotionItem {
+  id: string
+  kind: 'kinetic_preset' | 'motion_video'
+  category: string
+  name: string
+  duration_sec: number
+  energy: 'subtle' | 'natural' | 'lively'
+  tags: string[]
+  beat_arc_zh: string
+  recommended_tile_keywords?: string[]
+  video_url?: string
+  thumb_url?: string
+  sheet_url?: string
+  builtin?: boolean
+}
+
+export interface ExpressionMotionCombo {
+  id: string
+  name: string
+  description: string
+  motion_ids: string[]
+}
+
+export interface ExpressionMotionSynthesis {
+  timeline_zh: string
+  prompt_block_en: string
+  segments: {
+    id: string
+    name: string
+    kind: string
+    start_sec: number
+    end_sec: number
+    beat_arc_zh: string
+  }[]
+  recommended_tile_keywords?: string[]
+  motion_driver_label?: string
+}
+
 export interface DirectorPlan {
   reply_zh: string
   mode: 'exact_replica' | 'similar_type'
@@ -341,6 +469,7 @@ export interface DirectorPlan {
   character_id: string
   character_name: string
   candidate_id: string
+  candidate_title?: string
   douyin_url: string
   idea: string
   count: number
@@ -349,7 +478,14 @@ export interface DirectorPlan {
   natural_vivacity: boolean
   costume_refs: PoseGalleryItem[]
   pose_refs: PoseGalleryItem[]
+  motion_ids?: string[]
+  motion_names?: string[]
   should_launch: boolean
+  workflow_id?: string
+  workflow_name?: string
+  workflow_node_labels?: string[]
+  video_model?: string
+  video_resolution?: string
 }
 
 export interface DirectorMessage {
@@ -361,6 +497,9 @@ export interface DirectorMessage {
   plan?: DirectorPlan
   recommended_costumes?: PoseGalleryItem[]
   recommended_poses?: PoseGalleryItem[]
+  workflow_id?: string
+  workflow_name?: string
+  workflow_node_labels?: string[]
   batch_id?: string
   time: string
 }

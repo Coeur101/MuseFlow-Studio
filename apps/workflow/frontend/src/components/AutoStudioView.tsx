@@ -1,4 +1,4 @@
-import { VideoSettings } from './VideoSettings'
+import { VideoSettings, OMNI } from './VideoSettings'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Shirt,
   SlidersHorizontal,
+  Smile,
   Sparkles,
   Square,
   Trash2,
@@ -32,20 +33,30 @@ import { api } from '../api'
 import type {
   Candidate,
   CharacterModel,
+  CliInfo,
   DirectorMessage,
+  ExpressionMotionItem,
   GachaBatch,
   GachaCard,
   PoseGalleryItem,
   StylePresetsBundle,
+  WorkflowPreset,
 } from '../types'
+import { ExpressionMotionPicker } from './ExpressionMotionPicker'
 import { PoseGalleryPicker } from './PoseGalleryPicker'
 
 interface Props {
   candidates: Candidate[]
   characters: CharacterModel[]
+  clis: CliInfo[]
+  activeAgent: string
+  onChangeAgent: (agentId: string) => Promise<void>
   stylePresets: StylePresetsBundle
   batches: GachaBatch[]
   onBatchesChange: (batches: GachaBatch[]) => void
+  onWorkflowCreated: (wf: WorkflowPreset) => void
+  onOpenWorkflowById: (workflowId: string) => void
+  onRefreshWorkflows: () => Promise<void>
   onRefreshCharacters: () => Promise<void>
   onRefreshCandidates: () => Promise<void>
   onRefreshOutputs: () => Promise<void>
@@ -93,9 +104,15 @@ function stageOrder(status: GachaCard['status']): number {
 export function AutoStudioView({
   candidates,
   characters,
+  clis,
+  activeAgent,
+  onChangeAgent,
   stylePresets,
   batches,
   onBatchesChange,
+  onWorkflowCreated,
+  onOpenWorkflowById,
+  onRefreshWorkflows,
   onRefreshCharacters,
   onRefreshCandidates,
   onRefreshOutputs,
@@ -109,20 +126,22 @@ export function AutoStudioView({
     [candidates],
   )
 
-  const [leftTab, setLeftTab] = useState<'chat' | 'gallery' | 'form'>('chat')
+  const [leftTab, setLeftTab] = useState<'chat' | 'motions' | 'gallery' | 'form'>('chat')
 
-  // Shared context across chat / gallery / quick form
+  // Shared context across chat / motions / gallery / quick form
   const [characterId, setCharacterId] = useState<string>('default_base_face')
   const [candidateId, setCandidateId] = useState<string>('')
   const [pinnedCostumes, setPinnedCostumes] = useState<PoseGalleryItem[]>([])
   const [pinnedPoses, setPinnedPoses] = useState<PoseGalleryItem[]>([])
+  const [pinnedMotions, setPinnedMotions] = useState<ExpressionMotionItem[]>([])
 
-  // Chat Director state
+  // Chat Director state (默认先建工作流供确认，不直接扣额度开跑)
   const [messages, setMessages] = useState<DirectorMessage[]>([])
   const [chatInput, setChatInput] = useState('')
-  const [autoLaunch, setAutoLaunch] = useState(true)
+  const [autoLaunch, setAutoLaunch] = useState(false)
   const [sendingChat, setSendingChat] = useState(false)
-  const [galleryStats, setGalleryStats] = useState<{ costume: number; pose: number; character: number } | null>(null)
+  const [galleryStats, setGalleryStats] = useState<{ costume: number; pose: number } | null>(null)
+  const [previewCandOpen, setPreviewCandOpen] = useState(false)
   const chatBottomRef = useRef<HTMLDivElement | null>(null)
 
   // Quick Form state
@@ -131,8 +150,8 @@ export function AutoStudioView({
   const [douyinUrl, setDouyinUrl] = useState<string>('')
   const [idea, setIdea] = useState<string>('')
   const [count, setCount] = useState<number>(2)
-  const [videoModel, setVideoModel] = useState('muse-video-2.0')
-  const [resolution, setResolution] = useState('720p')
+  const [videoModel, setVideoModel] = useState<string>('muse-video-2.0')
+  const [resolution, setResolution] = useState<string>('720p')
   const [durationChoice, setDurationChoice] = useState<number>(0)
   const [naturalVivacity, setNaturalVivacity] = useState<boolean>(true)
   const [vivacityLevel, setVivacityLevel] = useState<'subtle' | 'natural' | 'lively'>('natural')
@@ -171,10 +190,10 @@ export function AutoStudioView({
   }, [characters, characterId])
 
   useEffect(() => {
-    if (!candidateId && !douyinUrl && readyCandidates.length > 0) {
-      setCandidateId(readyCandidates[0].id)
+    if (candidateId && !readyCandidates.some((c) => c.id === candidateId)) {
+      setCandidateId('')
     }
-  }, [readyCandidates, candidateId, douyinUrl])
+  }, [readyCandidates, candidateId])
 
   useEffect(() => {
     if (!activeBatchId && batches.length > 0) {
@@ -218,17 +237,6 @@ export function AutoStudioView({
     setPinnedPoses((prev) =>
       prev.some((x) => x.id === item.id) ? prev.filter((x) => x.id !== item.id) : [...prev.slice(-2), item],
     )
-  }
-
-  const handleImportGalleryChar = async (item: PoseGalleryItem) => {
-    try {
-      const res = await api.importGalleryCharacter(item.id)
-      await onRefreshCharacters()
-      setCharacterId(res.character.id)
-      onToast(`已将原创角色卡导入为基础人模并选中：${res.character.name}`)
-    } catch (err: any) {
-      onToast(err.message || '导入角色卡失败', true)
-    }
   }
 
   const handleQuickUploadFace = async (file: File) => {
@@ -289,7 +297,7 @@ export function AutoStudioView({
     }
   }
 
-  const handleSendChat = async (customText?: string) => {
+  const handleSendChat = async (customText?: string, overrideMotionIds?: string[]) => {
     const text = (customText ?? chatInput).trim()
     if (!text || !selectedChar || sendingChat) return
     setSendingChat(true)
@@ -301,13 +309,24 @@ export function AutoStudioView({
         candidate_id: candidateId,
         costume_ref_ids: pinnedCostumes.map((x) => x.id),
         pose_ref_ids: pinnedPoses.map((x) => x.id),
+        motion_ids: overrideMotionIds ?? pinnedMotions.map((x) => x.id),
+        cli_provider: activeAgent || 'agy',
+        video_model: videoModel,
+        video_resolution: resolution,
         auto_launch: autoLaunch,
       })
       setMessages((prev) => [...prev, res.user_message, res.assistant_message])
+      if (res.workflow) {
+        onWorkflowCreated(res.workflow)
+      }
       if (res.batch) {
         onBatchesChange([res.batch, ...batches.filter((b) => b.id !== res.batch!.id)])
         setActiveBatchId(res.batch.id)
-        onToast(`AI 已自动编排并启动 ${res.batch.count} 张抽卡，可在右侧实时看进度选片`)
+        onToast(
+          `AI 已先创建工作流「${res.workflow?.name || res.batch.workflow_name || '自动工作流'}」并一键跑通 ${res.batch.count} 张抽卡`,
+        )
+      } else if (res.workflow && !res.launch_error) {
+        onToast(`AI 已创建工作流「${res.workflow.name}」，可点「一键跑通」或进画布微调`)
       } else if (res.launch_error) {
         onToast(res.launch_error, true)
       }
@@ -319,33 +338,55 @@ export function AutoStudioView({
   }
 
   const handleLaunchFromPlan = async (msg: DirectorMessage) => {
-    if (!msg.plan || submitting) return
+    if ((!msg.plan && !msg.workflow_id) || submitting) return
     const p = msg.plan
     setSubmitting(true)
     try {
-      const useCostumes = pinnedCostumes.length ? pinnedCostumes : p.costume_refs
-      const usePoses = pinnedPoses.length ? pinnedPoses : p.pose_refs
-      const res = await api.startGachaBatch({
-        video_model: videoModel, video_resolution: resolution,
-        mode: p.mode,
-        face_only: useCostumes.length > 0 ? false : p.face_only,
-        character_id: selectedChar?.id || p.character_id,
-        candidate_id: p.candidate_id || candidateId,
-        douyin_url: p.douyin_url,
-        idea: p.idea,
-        count: p.count,
-        duration: p.duration,
-        aspect_ratio: '9:16',
-        natural_vivacity: p.natural_vivacity,
-        vivacity_level: p.vivacity_level,
-        costume_refs: useCostumes,
-        pose_refs: usePoses,
-      })
-      onBatchesChange([res.batch, ...batches.filter((b) => b.id !== res.batch.id)])
-      setActiveBatchId(res.batch.id)
-      onToast(`已按当前方案与已选参考图启动 ${res.batch.count} 张全自动抽卡`)
+      const useCostumes = pinnedCostumes.length ? pinnedCostumes : p?.costume_refs || []
+      const usePoses = pinnedPoses.length ? pinnedPoses : p?.pose_refs || []
+      const useMotionIds = pinnedMotions.length ? pinnedMotions.map((m) => m.id) : p?.motion_ids || []
+      let batch: GachaBatch
+      if (msg.workflow_id) {
+        const res = await api.runWorkflowGacha(msg.workflow_id, {
+          count: p?.count || 2,
+          costume_refs: useCostumes,
+          pose_refs: usePoses,
+          motion_ids: useMotionIds.length ? useMotionIds : undefined,
+          cli_provider: activeAgent || 'agy',
+          video_model: videoModel,
+          video_resolution: resolution,
+        })
+        batch = res.batch
+      } else if (p) {
+        const res = await api.startGachaBatch({
+          mode: p.mode,
+          face_only: useCostumes.length > 0 ? false : p.face_only,
+          character_id: selectedChar?.id || p.character_id,
+          candidate_id: p.candidate_id || candidateId,
+          douyin_url: p.douyin_url,
+          idea: p.idea,
+          count: p.count,
+          duration: p.duration,
+          aspect_ratio: '9:16',
+          natural_vivacity: p.natural_vivacity,
+          vivacity_level: p.vivacity_level,
+          costume_refs: useCostumes,
+          pose_refs: usePoses,
+          motion_ids: useMotionIds,
+          cli_provider: activeAgent || 'agy',
+          video_model: videoModel,
+          video_resolution: resolution,
+        })
+        batch = res.batch
+        onRefreshWorkflows().catch(() => {})
+      } else {
+        return
+      }
+      onBatchesChange([batch, ...batches.filter((b) => b.id !== batch.id)])
+      setActiveBatchId(batch.id)
+      onToast(`已基于工作流「${batch.workflow_name || msg.workflow_name || 'AI工作流'}」一键跑通 ${batch.count} 张抽卡`)
     } catch (err: any) {
-      onToast(err.message || '启动抽卡失败', true)
+      onToast(err.message || '一键跑通抽卡失败', true)
     } finally {
       setSubmitting(false)
     }
@@ -387,14 +428,14 @@ export function AutoStudioView({
 
     setSubmitting(true)
     try {
-      const targetDur =
+      const rawDur =
         durationChoice > 0
           ? durationChoice
           : selectedCand?.duration
-            ? Math.max(4, Math.min(30, Math.round(selectedCand.duration)))
+            ? Math.round(selectedCand.duration)
             : 10
+      const targetDur = videoModel === OMNI ? Math.max(3, Math.min(15, rawDur)) : Math.max(4, Math.min(30, rawDur))
       const res = await api.startGachaBatch({
-        video_model: videoModel, video_resolution: resolution,
         mode,
         face_only: mode === 'exact_replica' ? (pinnedCostumes.length > 0 ? false : faceOnly) : false,
         character_id: selectedChar.id,
@@ -409,10 +450,15 @@ export function AutoStudioView({
         overrides,
         costume_refs: pinnedCostumes,
         pose_refs: mode === 'similar_type' ? pinnedPoses : [],
+        motion_ids: pinnedMotions.map((m) => m.id),
+        cli_provider: activeAgent || 'agy',
+        video_model: videoModel,
+        video_resolution: resolution,
       })
       onBatchesChange([res.batch, ...batches.filter((b) => b.id !== res.batch.id)])
       setActiveBatchId(res.batch.id)
-      onToast(`已启动全自动抽卡（共 ${count} 张），将自动写词、生成并逐帧本地模型验收`)
+      onRefreshWorkflows().catch(() => {})
+      onToast(`已先创建工作流「${res.batch.workflow_name || '自动工作流'}」并一键启动 ${count} 张抽卡`)
     } catch (err: any) {
       onToast(err.message || '启动自动抽卡失败', true)
     } finally {
@@ -462,11 +508,12 @@ export function AutoStudioView({
       <aside className="w-full lg:w-[440px] xl:w-[480px] shrink-0 border-b lg:border-b-0 lg:border-r border-border bg-card flex flex-col overflow-hidden">
         {/* Top Mode Switcher */}
         <div className="px-4 py-3 border-b border-border space-y-2.5">
-          <div className="grid grid-cols-3 gap-1 bg-background p-1 rounded-xl border border-border text-xs">
+          <div className="grid grid-cols-4 gap-1 bg-background p-1 rounded-xl border border-border text-[11px]">
             {(
               [
-                ['chat', 'AI 对话建流', MessageSquare],
-                ['gallery', '服装 / 姿势库', Shirt],
+                ['chat', 'AI 建流', MessageSquare],
+                ['motions', '表情动作', Smile],
+                ['gallery', '服装姿势', Shirt],
                 ['form', '极速表单', SlidersHorizontal],
               ] as const
             ).map(([k, lbl, Icon]) => (
@@ -474,12 +521,17 @@ export function AutoStudioView({
                 key={k}
                 type="button"
                 onClick={() => setLeftTab(k)}
-                className={`cursor-pointer py-1.5 px-2 rounded-lg font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
+                className={`cursor-pointer py-1.5 px-1.5 rounded-lg font-medium inline-flex items-center justify-center gap-1 transition-colors ${
                   leftTab === k ? 'bg-foreground text-background' : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                <Icon className="size-3.5" />
-                <span>{lbl}</span>
+                <Icon className="size-3.5 shrink-0" />
+                <span className="truncate">{lbl}</span>
+                {k === 'motions' && pinnedMotions.length > 0 && (
+                  <span className="px-1 rounded-full bg-info text-white text-[10px] font-mono">
+                    {pinnedMotions.length}
+                  </span>
+                )}
                 {k === 'gallery' && (pinnedCostumes.length + pinnedPoses.length) > 0 && (
                   <span className="px-1 rounded-full bg-info text-white text-[10px] font-mono">
                     {pinnedCostumes.length + pinnedPoses.length}
@@ -505,7 +557,6 @@ export function AutoStudioView({
                 title="当前基础人模"
                 className="flex-1 min-w-0 rounded-lg bg-background border border-border px-2 py-1 text-xs truncate"
               >
-                {!characters.length && <option value="">请先上传人模</option>}
                 {characters.map((c) => (
                   <option key={c.id} value={c.id}>
                     人模：{c.name} {c.expression_tiles?.length ? `(${c.expression_tiles.length}格)` : ''}
@@ -536,11 +587,142 @@ export function AutoStudioView({
             />
           </div>
 
-          <VideoSettings model={videoModel} resolution={resolution}
-                change={(m, r) => { setVideoModel(m); setResolution(r) }} />
-          {/* Pinned Costume & Pose Reference Chips */}
-          {(pinnedCostumes.length > 0 || pinnedPoses.length > 0) && (
+          {/* Persistent Material / Viral Reference Video Selector (Always visible in AI Chat & all tabs) */}
+          <div className="flex items-center gap-1.5 text-xs">
+            <div className="flex items-center gap-1.5 flex-1 min-w-0">
+              <Film className="size-3.5 text-muted-foreground shrink-0" />
+              <select
+                value={candidateId}
+                onChange={(e) => {
+                  setCandidateId(e.target.value)
+                  if (e.target.value) setDouyinUrl('')
+                }}
+                title="选择素材库中的参考视频（供 AI 对话建流与抽卡绑定）"
+                className="flex-1 min-w-0 rounded-lg bg-background border border-border px-2 py-1 text-xs truncate"
+              >
+                <option value="">
+                  {readyCandidates.length > 0
+                    ? `素材视频：未选（可选 ${readyCandidates.length} 条素材 / 或纯原创）`
+                    : '素材视频：暂无已下载素材（可点右侧传MP4）'}
+                </option>
+                {readyCandidates.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    [{c.duration}s]{c.breakdown?.analysis ? '[已拆解] ' : ' '}
+                    {c.title.slice(0, 30)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {selectedCand?.video_url && (
+              <button
+                type="button"
+                onClick={() => setPreviewCandOpen(true)}
+                title={`预览当前已选素材：${selectedCand.title}`}
+                className="cursor-pointer shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-info/40 bg-info/10 text-info hover:bg-info/15 text-[11px] font-medium"
+              >
+                <Play className="size-3 fill-current" />
+                预览
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={uploadingVideo}
+              onClick={() => localVideoRef.current?.click()}
+              title="上传本地 MP4 到素材库并立即选中"
+              className="cursor-pointer shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-border hover:bg-muted text-[11px]"
+            >
+              {uploadingVideo ? <Loader2 className="size-3 animate-spin" /> : <Upload className="size-3" />}
+              传MP4
+            </button>
+            <input
+              ref={localVideoRef}
+              type="file"
+              accept="video/mp4,video/*"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) handleQuickUploadVideo(f)
+                e.target.value = ''
+              }}
+            />
+          </div>
+
+          <VideoSettings
+            model={videoModel}
+            resolution={resolution}
+            change={(m, r) => {
+              setVideoModel(m)
+              setResolution(r)
+            }}
+          />
+
+          {/* Local Multi-Agent Engine Switcher (AGY / Claude Code / Codex / Gemini) */}
+          {clis.length > 0 && (
+            <div className="flex items-center gap-1.5 text-[11px]">
+              <span className="text-muted-foreground shrink-0 flex items-center gap-1">
+                <Bot className="size-3" />
+                Agent：
+              </span>
+              <div className="flex items-center gap-1 overflow-x-auto flex-1">
+                {clis.map((c) => {
+                  const selected = activeAgent === c.id
+                  const shortName =
+                    c.id === 'agy'
+                      ? 'AGY'
+                      : c.id === 'claude'
+                        ? 'Claude'
+                        : c.id === 'codex'
+                          ? 'Codex'
+                          : 'Gemini'
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      disabled={!c.installed}
+                      title={c.installed ? `${c.label} · ${c.version}\n${c.resolved}` : `${c.label}（本机未检测到）`}
+                      onClick={() => onChangeAgent(c.id)}
+                      className={`cursor-pointer shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] transition-colors ${
+                        selected
+                          ? 'bg-foreground text-background border-foreground font-medium'
+                          : c.installed
+                            ? 'bg-background border-border text-foreground hover:bg-muted'
+                            : 'bg-background/50 border-border/50 text-muted-foreground/50 cursor-not-allowed'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          c.installed ? (selected ? 'bg-emerald-400' : 'bg-emerald-500') : 'bg-muted-foreground/40'
+                        }`}
+                      />
+                      <span>{shortName}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Pinned Costume, Pose & Expression-Action Reference Chips */}
+          {(pinnedCostumes.length > 0 || pinnedPoses.length > 0 || pinnedMotions.length > 0) && (
             <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+              {pinnedMotions.map((m, i) => (
+                <span
+                  key={`${m.id}-${i}`}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-info/10 border border-info/30 text-[11px] text-foreground"
+                >
+                  <Smile className="size-3 text-info shrink-0" />
+                  <span className="truncate max-w-[100px]">
+                    {i + 1}.{m.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPinnedMotions((prev) => prev.filter((_, idx) => idx !== i))}
+                    className="cursor-pointer text-muted-foreground hover:text-danger"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              ))}
               {pinnedCostumes.map((c) => (
                 <span
                   key={c.id}
@@ -582,7 +764,7 @@ export function AutoStudioView({
                     </div>
                     <p className="text-xs text-muted-foreground leading-relaxed">
                       你可以直接发抖音链接让我做「纯净换脸复刻」，或者说一句想要的感觉做「同类爆款二创」。我会自动从内置图库（
-                      {galleryStats ? `${galleryStats.costume} 套穿搭 / ${galleryStats.pose} 个姿势 / ${galleryStats.character} 张角色卡` : '加载中'}
+                      {galleryStats ? `${galleryStats.costume} 套穿搭 / ${galleryStats.pose} 个单人姿势` : '上千套穿搭与姿势图'}
                       ）挑选参考图并启动多卡自动生成与本地模型 6 关验收。
                     </p>
                   </div>
@@ -613,38 +795,112 @@ export function AutoStudioView({
                     >
                       <div className="whitespace-pre-wrap break-words">{m.text}</div>
 
-                      {/* Assistant Action Strip */}
-                      {m.role === 'assistant' && m.plan && (
-                        <div className="pt-1 flex items-center gap-1.5 flex-wrap border-t border-border/70">
-                          <span className="px-2 py-0.5 rounded bg-muted text-[11px] font-medium">
-                            {m.plan.mode === 'similar_type' ? '同类二创' : m.plan.face_only ? '复刻 · 仅换脸' : '复刻 · 换装'}
-                          </span>
-                          <span className="px-2 py-0.5 rounded bg-muted text-[11px] font-mono">
-                            {m.plan.count} 抽 · {m.plan.duration}s
-                          </span>
-                          {m.batch_id ? (
-                            <button
-                              type="button"
-                              onClick={() => setActiveBatchId(m.batch_id!)}
-                              className="cursor-pointer ml-auto text-[11px] text-info hover:underline font-medium"
-                            >
-                              查看此批次抽卡
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={submitting}
-                              onClick={() => handleLaunchFromPlan(m)}
-                              className="cursor-pointer ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-foreground text-background text-[11px] font-medium"
-                            >
-                              <Play className="size-3 fill-current" />
-                              按此方案立即抽卡
-                            </button>
+                      {/* AI Created Workflow Blueprint Card (Step 1: Workflow Created -> Step 2: One-Click Run) */}
+                      {m.role === 'assistant' && (m.workflow_id || m.plan) && (
+                        <div className="pt-2 space-y-2 border-t border-border/70">
+                          {m.workflow_id && (
+                            <div className="rounded-xl border border-border bg-card/80 p-2.5 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-foreground min-w-0">
+                                  <Workflow className="size-3.5 shrink-0 text-info" />
+                                  <span className="truncate">{m.workflow_name || 'AI 自动工作流'}</span>
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-muted text-[10px] text-muted-foreground shrink-0">
+                                  已保存工作流
+                                </span>
+                              </div>
+                              {m.plan && (
+                                <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-muted-foreground">
+                                  <span className="px-1.5 py-0.5 rounded bg-background border border-border/70 text-foreground">
+                                    人模：{m.plan.character_name}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border truncate max-w-[230px] ${
+                                      m.plan.candidate_title || m.plan.douyin_url
+                                        ? 'bg-info/10 border-info/30 text-info font-medium'
+                                        : 'bg-background border-border/70 text-muted-foreground'
+                                    }`}
+                                    title={m.plan.candidate_title || m.plan.douyin_url || '无参考视频（纯原创模式）'}
+                                  >
+                                    参考素材：{m.plan.candidate_title || (m.plan.douyin_url ? '抖音链接' : '未选（纯原创）')}
+                                  </span>
+                                </div>
+                              )}
+                              {m.workflow_node_labels && m.workflow_node_labels.length > 0 && (
+                                <div className="flex items-center gap-1 flex-wrap text-[10px] text-muted-foreground">
+                                  {m.workflow_node_labels.map((lbl, idx) => (
+                                    <React.Fragment key={`${lbl}-${idx}`}>
+                                      <span className="px-1.5 py-0.5 rounded bg-muted/80 border border-border/60 text-foreground/85">
+                                        {lbl}
+                                      </span>
+                                      {idx < m.workflow_node_labels!.length - 1 && (
+                                        <span className="opacity-50">→</span>
+                                      )}
+                                    </React.Fragment>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
                           )}
+
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {m.plan && (
+                              <>
+                                <span className="px-2 py-0.5 rounded bg-muted text-[11px] font-medium">
+                                  {m.plan.mode === 'similar_type' ? '同类二创' : m.plan.face_only ? '复刻 · 仅换脸' : '复刻 · 换装'}
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-muted text-[11px] font-mono">
+                                  {m.plan.count} 抽 · {m.plan.duration}s
+                                </span>
+                              </>
+                            )}
+                            <div className="ml-auto flex items-center gap-1.5">
+                              {m.workflow_id && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenWorkflowById(m.workflow_id!)}
+                                  className="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-border bg-card hover:bg-muted text-[11px] text-foreground"
+                                >
+                                  <Workflow className="size-3" />
+                                  画布查看/微调
+                                </button>
+                              )}
+                              {m.batch_id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveBatchId(m.batch_id!)}
+                                    className="cursor-pointer px-2 py-1 rounded-lg border border-info/40 bg-info/10 text-[11px] text-info hover:bg-info/15 font-medium"
+                                  >
+                                    查看抽卡
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={submitting}
+                                    onClick={() => handleLaunchFromPlan(m)}
+                                    className="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-foreground text-background text-[11px] font-medium"
+                                  >
+                                    <Play className="size-3 fill-current" />
+                                    再抽一轮
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={submitting}
+                                  onClick={() => handleLaunchFromPlan(m)}
+                                  className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-foreground text-background text-[11px] font-medium"
+                                >
+                                  <Play className="size-3 fill-current" />
+                                  一键跑通（抽 {m.plan?.count || 2} 张）
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         </div>
                       )}
 
-                      {/* Recommended Costumes from ai-pose-gallery-zh */}
+                      {/* Recommended Costumes */}
                       {m.role === 'assistant' && m.recommended_costumes && m.recommended_costumes.length > 0 && (
                         <div className="space-y-1.5 pt-1">
                           <div className="flex items-center justify-between text-[11px] text-muted-foreground">
@@ -689,7 +945,7 @@ export function AutoStudioView({
                         </div>
                       )}
 
-                      {/* Recommended Poses from ai-pose-gallery-zh */}
+                      {/* Recommended Poses */}
                       {m.role === 'assistant' && m.recommended_poses && m.recommended_poses.length > 0 && (
                         <div className="space-y-1.5 pt-1">
                           <div className="text-[11px] text-muted-foreground inline-flex items-center gap-1">
@@ -734,13 +990,13 @@ export function AutoStudioView({
             {/* Chat Composer */}
             <div className="p-3 border-t border-border bg-card space-y-2">
               <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                <label className="flex items-center gap-1.5 cursor-pointer select-none" title="默认关闭：AI 先建工作流并展示绑定素材与节点，由你确认后再点「一键跑通」">
                   <input
                     type="checkbox"
                     checked={autoLaunch}
                     onChange={(e) => setAutoLaunch(e.target.checked)}
                   />
-                  <span>对话后自动建流并启动抽卡</span>
+                  <span>对话后直接开跑（默认先建流确认）</span>
                 </label>
                 <div className="flex items-center gap-2">
                   <button
@@ -777,7 +1033,7 @@ export function AutoStudioView({
                       handleSendChat()
                     }
                   }}
-                  placeholder="告诉我需求、粘贴抖音链接，或选好服装/姿势后说：帮我生成 2 张抽卡..."
+                  placeholder="先在上方选好人模和素材视频，再说出需求（默认只建工作流不直接扣额度，确认后再点一键跑通）..."
                   className="flex-1 rounded-xl bg-background border border-border px-3 py-2 text-xs text-foreground resize-none"
                 />
                 <button
@@ -793,14 +1049,31 @@ export function AutoStudioView({
           </>
         )}
 
-        {/* TAB 2: Visual Pose / Costume / Character Reference Gallery */}
+        {/* TAB 2: Commercial Expression-Action Motion Library & Timeline Synthesizer */}
+        {leftTab === 'motions' && (
+          <ExpressionMotionPicker
+            candidates={candidates}
+            selectedMotions={pinnedMotions}
+            onSelectedMotionsChange={setPinnedMotions}
+            onCreateWorkflowWithMotions={(items) => {
+              const names = items.map((x) => x.name).join(' → ')
+              setLeftTab('chat')
+              handleSendChat(
+                `按我挑选的动态表情动作连招（${names}）创建同类爆款二创工作流，自然活人去僵，自动抽 2 张`,
+                items.map((x) => x.id),
+              )
+            }}
+            onToast={onToast}
+          />
+        )}
+
+        {/* TAB 3: Visual Pose & Costume Reference Gallery */}
         {leftTab === 'gallery' && (
           <PoseGalleryPicker
             pinnedCostumes={pinnedCostumes}
             pinnedPoses={pinnedPoses}
             onToggleCostume={toggleCostume}
             onTogglePose={togglePose}
-            onImportCharacter={handleImportGalleryChar}
             onPreviewImage={onPreviewImage}
           />
         )}
@@ -866,17 +1139,6 @@ export function AutoStudioView({
                     {uploadingVideo ? <Loader2 className="size-3 animate-spin" /> : <Upload className="size-3" />}
                     上传本地 MP4
                   </button>
-                  <input
-                    ref={localVideoRef}
-                    type="file"
-                    accept="video/mp4,video/*"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0]
-                      if (f) handleQuickUploadVideo(f)
-                      e.target.value = ''
-                    }}
-                  />
                 </div>
                 <input
                   type="text"
@@ -982,7 +1244,6 @@ export function AutoStudioView({
                   </div>
                 )}
               </div>
-
 
               <div className="grid grid-cols-4 gap-1.5">
                 {[1, 2, 3, 4].map((n) => (
@@ -1090,8 +1351,8 @@ export function AutoStudioView({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                 {[
-                  ['01 对话建流', '一句中文需求或粘贴抖音链接，AI 自动编排完整后台工作流'],
-                  ['02 看图选服装姿势', '内置千套 SFW 穿搭与单人姿势图库，服装图直传 @Image2 精准换装'],
+                  ['01 对话建流', 'AI 先为你创建并保存完整一等工作流（含人模、写词、6关QA与封装）'],
+                  ['02 一键跑通抽卡', '所有抽卡均严格基于该工作流执行，也可随时进画布微调节点再跑'],
                   ['03 模型强制验收', '每张抽卡自动由本地 CLI 逐帧审查 6 关，严防脸型跑偏与僵硬假笑'],
                   ['04 选定定稿入库', '在右侧播放对比过审视频，点击满意的一条自动封装 iPhone 18 Pro 元数据'],
                 ].map(([t, desc]) => (
@@ -1126,6 +1387,19 @@ export function AutoStudioView({
                       <span className="text-xs text-muted-foreground font-mono">
                         {activeBatch.duration}s · {activeBatch.aspect_ratio}
                       </span>
+                      {activeBatch.workflow_id && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenWorkflowById(activeBatch.workflow_id!)}
+                          title="在高级工作流画布中查看或微调此工作流"
+                          className="cursor-pointer inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-info/40 bg-info/10 text-info hover:bg-info/15 text-[11px] font-medium"
+                        >
+                          <Workflow className="size-3" />
+                          <span className="truncate max-w-[200px]">
+                            工作流：{activeBatch.workflow_name || activeBatch.workflow_id}
+                          </span>
+                        </button>
+                      )}
                     </div>
                     {activeBatch.idea && (
                       <p className="text-xs text-muted-foreground mt-0.5 truncate max-w-2xl">
@@ -1273,7 +1547,7 @@ export function AutoStudioView({
                             ) : (
                               <p className="text-xs text-muted-foreground text-center py-2">
                                 {card.status === 'queued'
-                                  ? '排队等待上一张抽卡完成后自动执行（按顺序调用所选视频服务）'
+                                  ? '排队等待上一张抽卡完成后自动执行（避免抢占 Muse 并发额度）'
                                   : card.stage_label}
                               </p>
                             )}
@@ -1426,6 +1700,36 @@ export function AutoStudioView({
           )}
         </div>
       </section>
+
+      {/* Inline Preview Modal for Selected Material Reference Video */}
+      {previewCandOpen && selectedCand?.video_url && (
+        <div
+          onClick={() => setPreviewCandOpen(false)}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-card border border-border overflow-hidden shadow-xl"
+          >
+            <div className="px-4 py-3 border-b border-border flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-foreground truncate">{selectedCand.title}</div>
+                <div className="text-[11px] text-muted-foreground font-mono">
+                  {selectedCand.duration}s · {selectedCand.resolution || '9:16'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewCandOpen(false)}
+                className="cursor-pointer p-1 text-muted-foreground hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <video src={selectedCand.video_url} controls autoPlay loop className="w-full max-h-[70vh] bg-black" />
+          </div>
+        </div>
+      )}
     </div>
   )
 }

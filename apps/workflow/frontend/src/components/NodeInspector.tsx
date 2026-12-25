@@ -1,5 +1,5 @@
 import { VideoSettings, OMNI } from './VideoSettings'
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import type { Node } from '@xyflow/react'
 import {
   CheckCircle2, FileText, SlidersHorizontal, Shirt, Image, Brush, Smile, PersonStanding,
@@ -25,6 +25,8 @@ import type {
   Candidate,
   CharacterModel,
   CliInfo,
+  ExpressionMotionCombo,
+  ExpressionMotionItem,
   LegacyJob,
   MuseCloudVideo,
   NodeState,
@@ -84,7 +86,18 @@ export function NodeInspector({
   const [gridPreset, setGridPreset] = useState<'4x2' | '3x2' | '2x2' | '3x3' | '1x1'>('4x2')
   const [uploadingGrid, setUploadingGrid] = useState(false)
   const [analyzingId, setAnalyzingId] = useState(false)
+  const [motionItems, setMotionItems] = useState<ExpressionMotionItem[]>([])
+  const [motionCombos, setMotionCombos] = useState<ExpressionMotionCombo[]>([])
   const exprGridFileRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    if (node?.type === 'style_transform' && motionItems.length === 0) {
+      api.listExpressionMotions().then((r) => {
+        setMotionItems(r.items || [])
+        setMotionCombos(r.combos || [])
+      }).catch(() => {})
+    }
+  }, [node?.type, motionItems.length])
 
   if (!node) return null
 
@@ -96,6 +109,30 @@ export function NodeInspector({
   const selectedCand = candidates.find((c) => c.id === d.candidate_id)
   const selectedChar = characters.find((c) => c.id === (d.character_id || 'default_base_face')) || characters[0]
   const out = nodeState?.output
+  const providerModelOptions = (() => {
+    const p = String(d.cli_provider || 'agy').toLowerCase()
+    if (p === 'claude') {
+      return [
+        { id: 'sonnet', label: 'Claude Sonnet（推荐）' },
+        { id: 'opus', label: 'Claude Opus' },
+        { id: 'haiku', label: 'Claude Haiku' },
+      ]
+    }
+    if (p === 'codex') {
+      return [
+        { id: 'gpt-5.4', label: 'GPT-5.4（推荐）' },
+        { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
+        { id: 'o3', label: 'OpenAI o3' },
+      ]
+    }
+    if (p === 'gemini') {
+      return [
+        { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+        { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+      ]
+    }
+    return models
+  })()
 
   return (
     <aside className="inspector w-[min(380px,45vw)] max-[700px]:w-full shrink-0 h-full bg-card border-l border-border flex flex-col overflow-hidden">
@@ -615,8 +652,8 @@ export function NodeInspector({
                 <label htmlFor="nodeinspector-style-duration" className="block text-xs text-muted-foreground mb-1">目标时长 (4-30s)</label>
                 <input id="nodeinspector-style-duration"
                   type="number"
-                  min={d.video_model === OMNI ? 3 : 4}
-                  max={d.video_model === OMNI ? 15 : 30}
+                  min={4}
+                  max={30}
                   value={d.duration ?? 10}
                   onChange={(e) => patch({ duration: Number(e.target.value) || 10 })}
                   className="w-full rounded-lg bg-background border border-border px-2.5 py-2 text-foreground"
@@ -809,6 +846,70 @@ export function NodeInspector({
                   </div>
 
                   </details>
+
+                  {/* Dynamic Expression-Action Library Sequence (Anti-Stiffening Timeline) */}
+                  {isSimilar && (
+                    <div className="rounded-xl bg-background border border-info/30 p-2.5 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-foreground inline-flex items-center gap-1.5">
+                          <Smile className="w-3.5 h-3.5 text-info" />
+                          表情动作库连招（去僵时间轴）
+                        </span>
+                        {(d.motion_ids?.length || 0) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => patch({ motion_ids: [] })}
+                            className="cursor-pointer text-[11px] text-muted-foreground hover:text-danger"
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                      {motionCombos.length > 0 && (
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {motionCombos.map((cb) => (
+                            <button
+                              key={cb.id}
+                              type="button"
+                              title={cb.description}
+                              onClick={() => patch({ motion_ids: cb.motion_ids })}
+                              className="cursor-pointer px-2 py-0.5 rounded-md border border-border bg-card hover:bg-muted text-[11px] text-foreground"
+                            >
+                              {cb.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {Array.isArray(d.motion_ids) && d.motion_ids.length > 0 ? (
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {(d.motion_ids as string[]).map((mid, idx) => {
+                            const found = motionItems.find((x) => x.id === mid)
+                            return (
+                              <button
+                                key={`${mid}-${idx}`}
+                                type="button"
+                                onClick={() =>
+                                  patch({
+                                    motion_ids: (d.motion_ids as string[]).filter((_, i) => i !== idx),
+                                  })
+                                }
+                                className="cursor-pointer inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-info/10 border border-info/30 text-[11px] text-foreground"
+                              >
+                                <span className="font-mono text-[10px] opacity-70">{idx + 1}.</span>
+                                <span>{found?.name || mid}</span>
+                                <X className="w-2.5 h-2.5 opacity-70" />
+                              </button>
+                            )
+                          })}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-muted-foreground">
+                          未选连招（可点上方一键套路，或在「自动抽卡 → 表情动作」里上传/截取真人驱动视频）
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Category Tabs */}
                   <div className={`grid ${isSimilar ? 'grid-cols-5' : 'grid-cols-3'} gap-1 bg-background p-1 rounded-xl border border-border`}>
                     {tabs.map(([k, lbl, cnt]) => (
@@ -1051,7 +1152,7 @@ export function NodeInspector({
                     <label htmlFor="nodeinspector-provider" className="block text-xs text-muted-foreground mb-1">本地 CLI 工具</label>
                     <select id="nodeinspector-provider"
                       value={d.cli_provider || 'agy'}
-                      onChange={(e) => patch({ cli_provider: e.target.value })}
+                      onChange={(e) => patch({ cli_provider: e.target.value, model: '' })}
                       className="w-full rounded-lg bg-background border border-border px-2.5 py-2 text-foreground"
                     >
                       {clis.map((c) => (
@@ -1069,8 +1170,8 @@ export function NodeInspector({
                       onChange={(e) => patch({ model: e.target.value })}
                       className="w-full rounded-lg bg-background border border-border px-2.5 py-2 text-foreground"
                     >
-                      <option value="">跟随全局默认模型</option>
-                      {models.map((m) => (
+                      <option value="">跟随该 Agent 默认模型</option>
+                      {providerModelOptions.map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.label} ({m.id})
                         </option>
@@ -1153,10 +1254,19 @@ export function NodeInspector({
         {/* 6. muse_generate */}
         {ntype === 'muse_generate' && (
           <div className="space-y-3">
-            <VideoSettings model={d.video_model} resolution={d.video_resolution}
-              change={(video_model, video_resolution) => patch({ video_model, video_resolution,
-                label: video_model === OMNI ? 'Omni Flash 1.2 生成' : 'Muse Video 2.0 生成',
-                ...(video_model === OMNI ? { aspect_ratio: d.aspect_ratio === '16:9' ? '16:9' : '9:16' } : {}) })} />
+            <VideoSettings
+              model={d.video_model}
+              resolution={d.video_resolution}
+              change={(video_model, video_resolution) =>
+                patch({
+                  video_model,
+                  video_resolution,
+                  label: video_model === OMNI ? 'Google Flow · Omni Flash 1.2 生成' : 'Muse Video 2.0 生成',
+                  auto_cloud_recover: video_model !== OMNI,
+                  ...(video_model === OMNI ? { aspect_ratio: d.aspect_ratio === '16:9' ? '16:9' : '9:16' } : {}),
+                })
+              }
+            />
             <div>
               <label htmlFor="nodeinspector-muse-mode" className="block text-xs text-muted-foreground mb-1">视频生成模式</label>
               <select id="nodeinspector-muse-mode"
@@ -1189,7 +1299,12 @@ export function NodeInspector({
                 >
                   <option value="9:16">9:16</option>
                   <option value="16:9">16:9</option>
-                  {d.video_model !== OMNI && <><option value="3:4">3:4</option><option value="1:1">1:1</option></>}
+                  {d.video_model !== OMNI && (
+                    <>
+                      <option value="3:4">3:4</option>
+                      <option value="1:1">1:1</option>
+                    </>
+                  )}
                 </select>
               </div>
             </div>
@@ -1198,8 +1313,8 @@ export function NodeInspector({
                 <label htmlFor="nodeinspector-interval" className="block text-xs text-muted-foreground mb-1">轮询间隔 (s)</label>
                 <input id="nodeinspector-interval"
                   type="number"
-                  min={d.video_model === OMNI ? 3 : 4}
-                  max={d.video_model === OMNI ? 15 : 30}
+                  min={4}
+                  max={30}
                   value={d.poll_interval ?? 8}
                   onChange={(e) => patch({ poll_interval: Number(e.target.value) || 8 })}
                   className="w-full rounded-lg bg-background border border-border px-2.5 py-2 text-foreground"
@@ -1217,15 +1332,17 @@ export function NodeInspector({
                 />
               </div>
             </div>
-            {d.video_model !== OMNI && (<label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={d.auto_cloud_recover !== false}
-                onChange={(e) => patch({ auto_cloud_recover: e.target.checked })}
-                className="accent-foreground"
-              />
-              <span className="text-foreground">超时自动找回成片</span>
-            </label>)}
+            {d.video_model !== OMNI && (
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={d.auto_cloud_recover !== false}
+                  onChange={(e) => patch({ auto_cloud_recover: e.target.checked })}
+                  className="accent-foreground"
+                />
+                <span className="text-foreground">超时自动找回成片</span>
+              </label>
+            )}
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -1242,7 +1359,7 @@ export function NodeInspector({
                 onChange={(e) => patch({ reuse_existing_job_id: e.target.value })}
                 className="w-full rounded-lg bg-background border border-border px-2.5 py-2 text-foreground"
               >
-                <option value="">调用选定视频模型生成（默认）</option>
+                <option value="">正常调用 muse2api 生成（默认）</option>
                 {legacyJobs
                   .filter((j) => Boolean(j.raw_video))
                   .map((j) => (
@@ -1286,8 +1403,8 @@ export function NodeInspector({
                 onChange={(e) => patch({ model: e.target.value })}
                 className="w-full rounded-lg bg-background border border-border px-2.5 py-2 text-foreground"
               >
-                <option value="">跟随全局默认模型</option>
-                {models.map((m) => (
+                <option value="">跟随该 Agent 默认模型</option>
+                {providerModelOptions.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label} ({m.id})
                   </option>
@@ -1428,6 +1545,25 @@ export function NodeInspector({
                 onChange={(e) => patch({ output_prefix: e.target.value })}
                 className="w-full rounded-lg bg-background border border-border px-2.5 py-1.5 text-foreground font-mono"
               />
+            </div>
+            <div className="rounded-xl bg-background border border-success/30 p-2.5 space-y-1.5">
+              <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-foreground">
+                <input
+                  type="checkbox"
+                  checked={d.strip_c2pa !== false}
+                  onChange={(e) => patch({ strip_c2pa: e.target.checked })}
+                  className="accent-foreground"
+                />
+                <span>最后一步自动清除 C2PA 与 AI 溯源凭证</span>
+              </label>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                无损剥离 MP4 中的 C2PA (JUMBF / UUID)、XMP、非音视频数据轨与 H.264/HEVC SEI 溯源包，保留纯净 iPhone 18 Pro 拍摄参数并回读验证 0 残留。
+              </p>
+              {out?.c2pa_report?.summary_zh && (
+                <div className="text-[11px] text-success font-medium pt-0.5">
+                  {out.c2pa_report.summary_zh}
+                </div>
+              )}
             </div>
           </div>
         )}

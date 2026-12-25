@@ -34,6 +34,7 @@ import {
   Square,
   Terminal,
   Upload,
+  Wand2,
 } from 'lucide-react'
 import { autoLayoutGraph, NODE_SPECS, PALETTE_GROUPS, PORT_COLORS } from '../nodeCatalog'
 import type {
@@ -86,6 +87,7 @@ interface CanvasProps {
   onSelectWorkflow: (wf: WorkflowPreset) => void
   onSaveWorkflow: (asNew: boolean, name?: string, description?: string) => Promise<void>
   onRunWorkflow: (opts?: { targetNodeId?: string; fromNodeId?: string }) => Promise<void>
+  onGachaWorkflow?: (count?: number) => Promise<void>
   onCancelRun: () => Promise<void>
   onRefreshCharacters: () => Promise<void>
   onPreviewImage: (url: string, title: string) => void
@@ -144,6 +146,7 @@ function WorkflowCanvasInner(props: CanvasProps) {
     onSelectWorkflow,
     onSaveWorkflow,
     onRunWorkflow,
+    onGachaWorkflow,
     onCancelRun,
     onPreviewImage,
     onToast,
@@ -319,7 +322,7 @@ function WorkflowCanvasInner(props: CanvasProps) {
               data: {
                 ...(n.data || {}),
                 generation_mode: mode,
-                label: n.data?.video_model === 'gemini-omni-1.2-flash' ? 'Omni Flash 1.2 生成' : mode === 'similar_type' ? 'Muse 图生视频原创直出' : 'Muse Video 2.0 生成',
+                label: n.data?.video_model === 'gemini-omni-1.2-flash' ? 'Google Flow · Omni Flash 1.2 生成' : mode === 'similar_type' ? 'Muse 图生视频原创直出' : 'Muse Video 2.0 生成',
               },
             }
           }
@@ -464,6 +467,16 @@ function WorkflowCanvasInner(props: CanvasProps) {
           <IconAction label="保存修改" onClick={() => onSaveWorkflow(false)}>
             <Save />
           </IconAction>
+          {onGachaWorkflow && !isRunning && (
+            <button
+              type="button"
+              className="tool outlined"
+              title="基于当前工作流一键抽卡（自动生成 2 张并由本地模型 6 关验收）"
+              onClick={() => onGachaWorkflow(2)}
+            >
+              <Wand2 className="size-4" />一键抽卡
+            </button>
+          )}
           {isRunning ? (
             <button className="tool stop" onClick={onCancelRun} title="停止运行">
               <Loader2 className="animate-spin" />停止<Square className="fill-current" />

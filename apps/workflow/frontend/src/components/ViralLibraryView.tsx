@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react'
 import {
+  Camera,
   CloudDownload,
+  Copy,
   ExternalLink,
   FileText,
   Film,
@@ -11,12 +13,13 @@ import {
   RefreshCw,
   Search,
   Send,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react'
 import { api } from '../api'
-import type { Candidate, MuseCloudDoc } from '../types'
+import type { Candidate, MuseCloudDoc, ViralBreakdown } from '../types'
 
 interface Props {
   candidates: Candidate[]
@@ -35,8 +38,29 @@ export function ViralLibraryView({ candidates, onRefresh, onLoadToCanvas, onPrev
   const [museDocOpen, setMuseDocOpen] = useState(false)
   const [museDocs, setMuseDocs] = useState<MuseCloudDoc[]>([])
   const [loadingDocs, setLoadingDocs] = useState(false)
+  const [analyzingId, setAnalyzingId] = useState<string>('')
+  const [reportModal, setReportModal] = useState<{ cand: Candidate; bd: ViralBreakdown } | null>(null)
   const mdInputRef = useRef<HTMLInputElement | null>(null)
   const mp4InputRef = useRef<HTMLInputElement | null>(null)
+
+  const handleAnalyzeCandidate = async (cand: Candidate, force = false) => {
+    if (!force && cand.breakdown?.analysis) {
+      setReportModal({ cand, bd: cand.breakdown })
+      return
+    }
+    setAnalyzingId(cand.id)
+    try {
+      onToast(`正在调用通用 Skill 深度拆解《${cand.title.slice(0, 18)}》（镜头切点 + 运镜 + 逐秒脚本）...`)
+      const res = await api.analyzeCandidate(cand.id, force)
+      setReportModal({ cand, bd: res.breakdown })
+      await onRefresh()
+      onToast('7 维爆款拆解报告已生成并保存')
+    } catch (err: any) {
+      onToast(err.message || '深度拆解失败', true)
+    } finally {
+      setAnalyzingId('')
+    }
+  }
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -360,15 +384,32 @@ export function ViralLibraryView({ candidates, onRefresh, onLoadToCanvas, onPrev
                       </button>
                     </div>
                     <div className="flex items-center justify-between pt-1 border-t border-border">
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1 flex-wrap">
+                        <button
+                          type="button"
+                          disabled={c.status !== 'ready' || analyzingId === c.id}
+                          onClick={() => handleAnalyzeCandidate(c, false)}
+                          className={`cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors disabled:opacity-40 ${
+                            c.breakdown?.analysis
+                              ? 'bg-success/10 text-success border border-success/25 hover:bg-success/15'
+                              : 'text-foreground hover:bg-accent'
+                          }`}
+                        >
+                          {analyzingId === c.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Camera className="w-3 h-3 text-info" />
+                          )}
+                          {c.breakdown?.analysis ? '看拆解报告' : '运镜脚本拆解'}
+                        </button>
                         {c.sheet_url && (
                           <button
                             type="button"
                             onClick={() => onPreviewImage(c.sheet_url, `${c.title} · 2fps 拼图`)}
-                            className="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-foreground hover:bg-accent"
+                            className="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-muted-foreground hover:text-foreground hover:bg-accent"
                           >
-                            <Grid className="w-3 h-3 text-info" />
-                            2fps 拼图
+                            <Grid className="w-3 h-3" />
+                            拼图
                           </button>
                         )}
                       </div>
@@ -462,6 +503,193 @@ export function ViralLibraryView({ candidates, onRefresh, onLoadToCanvas, onPrev
           </div>
         </div>
       )}
+
+      {/* 7-Dimension Viral Breakdown Modal (powered by universal skill viral-video-deconstructor) */}
+      {reportModal && (() => {
+        const { cand, bd } = reportModal
+        const an = bd.analysis
+        const sc = bd.forensics?.scenes || {}
+        const au = bd.forensics?.audio || {}
+        const st = bd.forensics?.stream || {}
+        return (
+          <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-5xl max-h-[90vh] rounded-2xl bg-card border border-border overflow-hidden shadow-2xl flex flex-col">
+              {/* Header */}
+              <div className="px-5 py-3.5 border-b border-border flex items-center justify-between gap-3 flex-wrap">
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-foreground flex items-center gap-2">
+                    <Camera className="w-4 h-4 text-info shrink-0" />
+                    <span className="truncate">爆款 7 维拆解（运镜 · 脚本 · 二创公式）：{cand.title}</span>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground font-mono mt-0.5">
+                    通用 Skill: {bd.skill} · {st.duration || cand.duration}s · {st.resolution || cand.resolution} · {sc.shot_count || 1} 镜 (ASL {sc.avg_shot_length_sec || '-'}s · {sc.pacing_style || '-'})
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(bd.markdown_report || '')
+                      onToast('已复制完整 Markdown 拆解报告')
+                    }}
+                    className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border hover:bg-muted text-xs"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    复制 MD
+                  </button>
+                  <button
+                    type="button"
+                    disabled={analyzingId === cand.id}
+                    onClick={() => handleAnalyzeCandidate(cand, true)}
+                    className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border hover:bg-muted text-xs"
+                  >
+                    {analyzingId === cand.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    重新拆解
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportModal(null)
+                      onLoadToCanvas(cand, 'similar_type')
+                    }}
+                    className="cursor-pointer inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    按此公式去二创
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReportModal(null)}
+                    className="cursor-pointer p-1.5 rounded-lg hover:bg-muted text-muted-foreground"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Body */}
+              <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
+                {/* Summary + Forensics Metrics */}
+                <div className="rounded-xl border border-border bg-background p-3.5 space-y-2.5">
+                  <p className="text-sm font-medium text-foreground leading-relaxed">{an.summary_zh}</p>
+                  <div className="flex items-center gap-2 flex-wrap font-mono text-[11px] text-muted-foreground">
+                    <span className="px-2 py-0.5 rounded bg-muted border border-border">赛道：{an.genre_positioning?.track}</span>
+                    <span className="px-2 py-0.5 rounded bg-muted border border-border">镜头数：{sc.shot_count || 1} 镜</span>
+                    <span className="px-2 py-0.5 rounded bg-muted border border-border">平均镜头时长 ASL：{sc.avg_shot_length_sec || '-'}s</span>
+                    <span className="px-2 py-0.5 rounded bg-muted border border-border">
+                      音频高潮秒点：{(au.peak_timestamps || []).length ? (au.peak_timestamps || []).map((t) => `${t}s`).join(', ') : '平稳'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Keyframes Strip */}
+                {bd.keyframes_url && (
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-foreground">黄金 3 秒与逐镜头关键帧取证（点击放大）</div>
+                    <img
+                      src={bd.keyframes_url}
+                      alt="关键帧取证"
+                      onClick={() => onPreviewImage(bd.keyframes_url!, `${cand.title} · 关键帧取证`)}
+                      className="cursor-pointer w-full rounded-xl border border-border bg-black max-h-60 object-contain"
+                    />
+                  </div>
+                )}
+
+                {/* 3s Hook + Cinematography Grid */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="rounded-xl border border-border bg-background p-4 space-y-2">
+                    <div className="font-semibold text-foreground">黄金 3 秒钩子拆解（0s - 3s）</div>
+                    <div><span className="text-muted-foreground">视觉钩子：</span>{an.hook_3s?.visual_hook}</div>
+                    <div><span className="text-muted-foreground">文案/字幕钩子：</span>{an.hook_3s?.text_hook}</div>
+                    <div><span className="text-muted-foreground">听觉/节奏钩子：</span>{an.hook_3s?.audio_hook}</div>
+                    <div><span className="text-muted-foreground">止滑留存原理：</span>{an.hook_3s?.stop_scroll_reason}</div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-background p-4 space-y-2">
+                    <div className="font-semibold text-foreground">运镜与视听语言分析</div>
+                    <div><span className="text-muted-foreground">景别推进：</span>{an.camera_cinematography?.shot_size_progression}</div>
+                    <div><span className="text-muted-foreground">机位角度：</span>{an.camera_cinematography?.camera_angles}</div>
+                    <div><span className="text-muted-foreground">运镜与转场：</span>{an.camera_cinematography?.camera_movements}</div>
+                    <div><span className="text-muted-foreground">光线与色调：</span>{an.camera_cinematography?.lighting_and_color}</div>
+                    <div><span className="text-muted-foreground">画面质感：</span>{an.camera_cinematography?.visual_texture}</div>
+                  </div>
+                </div>
+
+                {/* Shot-by-Shot Script Table */}
+                <div className="space-y-2">
+                  <div className="font-semibold text-foreground">逐镜头分镜与脚本表</div>
+                  <div className="rounded-xl border border-border overflow-x-auto bg-background">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="bg-muted text-muted-foreground border-b border-border">
+                        <tr>
+                          <th className="py-2 px-3 whitespace-nowrap">镜号</th>
+                          <th className="py-2 px-3 whitespace-nowrap">时间段</th>
+                          <th className="py-2 px-3 whitespace-nowrap">景别/机位</th>
+                          <th className="py-2 px-3 whitespace-nowrap">运镜与转场</th>
+                          <th className="py-2 px-3">画面主体与动作</th>
+                          <th className="py-2 px-3">字幕/口播</th>
+                          <th className="py-2 px-3">留存作用</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {(an.shot_script || []).map((row, idx) => (
+                          <tr key={`${row.shot_no}-${idx}`}>
+                            <td className="py-2 px-3 font-mono font-semibold whitespace-nowrap">{row.shot_no}</td>
+                            <td className="py-2 px-3 font-mono whitespace-nowrap">{row.time_range}</td>
+                            <td className="py-2 px-3 whitespace-nowrap">{row.framing_angle}</td>
+                            <td className="py-2 px-3">{row.camera_move_transition}</td>
+                            <td className="py-2 px-3 leading-relaxed">{row.visual_action}</td>
+                            <td className="py-2 px-3">{row.caption_or_voiceover}</td>
+                            <td className="py-2 px-3 text-muted-foreground">{row.retention_role}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Remix Formula & Adaptation Ideas */}
+                <div className="rounded-xl border border-border bg-background p-4 space-y-3">
+                  <div className="font-semibold text-foreground">可复用「同类爆款二创公式」</div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <div className="text-muted-foreground mb-1">必须保留的不变骨架：</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(an.remix_formula?.keep_invariants || []).map((x, i) => (
+                          <span key={i} className="px-2 py-0.5 rounded bg-success/10 text-success border border-success/25">{x}</span>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground mb-1">彻底去重的可替换变量：</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(an.remix_formula?.swap_variables || []).map((x, i) => (
+                          <span key={i} className="px-2 py-0.5 rounded bg-info/10 text-info border border-info/25">{x}</span>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                  {an.remix_formula?.director_brief_zh && (
+                    <div className="rounded-lg bg-muted p-2.5 text-foreground">
+                      <span className="font-semibold">AI 导演一句话二创指令：</span>
+                      {an.remix_formula.director_brief_zh}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {(an.remix_formula?.adaptation_ideas || []).map((ad, idx) => (
+                      <div key={idx} className="rounded-lg border border-border bg-card p-3 space-y-1">
+                        <div className="font-semibold text-foreground">改编方案 {idx + 1}：{ad.title}</div>
+                        <div className="text-muted-foreground">切入角度：{ad.angle}</div>
+                        <div>前 3 秒钩子：{ad.opening_hook}</div>
+                        <div className="text-muted-foreground leading-relaxed">分镜大纲：{ad.script_outline}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
     </div>
   )
 }

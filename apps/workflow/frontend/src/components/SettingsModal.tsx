@@ -16,6 +16,7 @@ export function SettingsModal({ open, onClose, onSaved, onToast }: Props) {
   const [clis, setClis] = useState<CliInfo[]>([])
   const [models, setModels] = useState<{ id: string; label: string }[]>([])
   const [testing, setTesting] = useState(false)
+  const [scanning, setScanning] = useState(false)
 
   const [loadFailed, setLoadFailed] = useState(false)
   useEffect(() => {
@@ -62,6 +63,32 @@ export function SettingsModal({ open, onClose, onSaved, onToast }: Props) {
       onClose()
     } catch (err: any) {
       onToast(err.message || '保存失败', true)
+    }
+  }
+
+  const handlePickCli = async (c: CliInfo) => {
+    const nextBin = c.resolved || c.bin
+    setCfg((prev) => (prev ? { ...prev, gemini_cli_bin: nextBin, gemini_model: c.id === 'agy' ? prev.gemini_model : '' } : prev))
+    try {
+      const m = await api.listModels(nextBin, c.id)
+      setModels(m.models || [])
+    } catch {
+      setModels([])
+    }
+  }
+
+  const handleRescanClis = async () => {
+    setScanning(true)
+    try {
+      const res = await api.detectClis(true)
+      const list = res.clis || []
+      setClis(list)
+      const readyNames = list.filter((x) => x.installed).map((x) => `${x.id}(${x.version})`)
+      onToast(readyNames.length ? `已扫描到 ${readyNames.length} 个本机 Agent：${readyNames.join(' / ')}` : '未扫描到可用本机 CLI', !readyNames.length)
+    } catch (err: any) {
+      onToast(err.message || '重新扫描失败', true)
+    } finally {
+      setScanning(false)
     }
   }
 
@@ -127,35 +154,51 @@ export function SettingsModal({ open, onClose, onSaved, onToast }: Props) {
 
           {/* Detected Local CLIs */}
           <div className="space-y-2.5">
-            <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-              <Terminal className="w-3.5 h-3.5 text-foreground" />
-              本地 CLI
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                <Terminal className="w-3.5 h-3.5 text-foreground" />
+                本地多 Agent CLI（点选即可切换默认写词与 QA 引擎）
+              </div>
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={handleRescanClis}
+                className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-muted text-[11px] text-foreground"
+              >
+                <RefreshCw className={`w-3 h-3 ${scanning ? 'animate-spin' : ''}`} />
+                重新扫描本机 Agent
+              </button>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-              {clis.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => setCfg({ ...cfg, gemini_cli_bin: c.resolved || c.bin })}
-                  className={`cursor-pointer text-left p-2.5 rounded-xl border transition-colors ${
-                    cfg.gemini_cli_bin.toLowerCase().includes(c.id)
-                      ? 'bg-foreground/8 border-foreground/20'
-                      : 'bg-background border-border hover:border-muted-foreground/50'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-foreground">{c.label}</span>
-                    {c.installed ? (
-                      <CheckCircle2 className="w-4 h-4 text-success shrink-0" />
-                    ) : (
-                      <XCircle className="w-4 h-4 text-muted-foreground shrink-0" />
-                    )}
-                  </div>
-                  <div className="text-[11px] font-mono text-muted-foreground mt-1 truncate">
-                    {c.installed ? `${c.version} · ${c.resolved}` : '本机未检测到'}
-                  </div>
-                </button>
-              ))}
+              {clis.map((c) => {
+                const isSelected =
+                  cfg.gemini_cli_bin.toLowerCase() === c.id ||
+                  cfg.gemini_cli_bin.toLowerCase().includes(c.id)
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => handlePickCli(c)}
+                    className={`cursor-pointer text-left p-2.5 rounded-xl border transition-colors ${
+                      isSelected
+                        ? 'bg-foreground/8 border-foreground/40 ring-1 ring-foreground/20'
+                        : 'bg-background border-border hover:border-muted-foreground/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">{c.label}</span>
+                      {c.installed ? (
+                        <CheckCircle2 className="w-4 h-4 text-success shrink-0" />
+                      ) : (
+                        <XCircle className="w-4 h-4 text-muted-foreground shrink-0" />
+                      )}
+                    </div>
+                    <div className="text-[11px] font-mono text-muted-foreground mt-1 truncate" title={c.resolved || c.error}>
+                      {c.installed ? `${c.version} · ${c.resolved}` : '本机未检测到（可在下方手动填路径）'}
+                    </div>
+                  </button>
+                )
+              })}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
@@ -179,16 +222,19 @@ export function SettingsModal({ open, onClose, onSaved, onToast }: Props) {
                 </div>
               </div>
               <div>
-                <label htmlFor="settingsmodal-model" className="block text-xs text-muted-foreground mb-1">默认模型</label>
+                <label htmlFor="settingsmodal-model" className="block text-xs text-muted-foreground mb-1">默认模型（留空则跟随所选 Agent 默认模型）</label>
                 <select id="settingsmodal-model"
                   value={cfg.gemini_model}
                   onChange={(e) => setCfg({ ...cfg, gemini_model: e.target.value })}
                   className="w-full rounded-lg bg-background border border-border px-3 py-2 text-foreground"
                 >
-                  {models.length === 0 && <option value={cfg.gemini_model}>{cfg.gemini_model}</option>}
+                  {!models.some((m) => m.id === '') && <option value="">跟随所选 Agent 默认模型</option>}
+                  {cfg.gemini_model && !models.some((m) => m.id === cfg.gemini_model) && (
+                    <option value={cfg.gemini_model}>{cfg.gemini_model}</option>
+                  )}
                   {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label} ({m.id})
+                    <option key={m.id || '__default__'} value={m.id}>
+                      {m.id ? `${m.label} (${m.id})` : m.label}
                     </option>
                   ))}
                 </select>

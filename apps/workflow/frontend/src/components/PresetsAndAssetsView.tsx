@@ -1,23 +1,27 @@
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   BookOpen,
   Copy,
   Grid2x2,
   Layers,
   Loader2,
+  Lock,
   Palette,
+  Plug,
   Plus,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Trash2,
   Upload,
   UserCheck,
+  Wand2,
   Workflow,
 } from 'lucide-react'
 import { NodeIcon } from './StudioNode'
 import type { StudioNodeType } from '../types'
 import { api } from '../api'
-import type { CharacterModel, PitfallEntry, StylePresetsBundle, WorkflowPreset } from '../types'
+import type { CharacterModel, PitfallEntry, StylePresetsBundle, VideoPluginInfo, WorkflowPreset } from '../types'
 
 interface Props {
   workflows: WorkflowPreset[]
@@ -25,6 +29,7 @@ interface Props {
   stylePresets: StylePresetsBundle
   pitfalls: PitfallEntry[]
   onOpenWorkflow: (wf: WorkflowPreset) => void
+  onGachaWorkflow?: (wf: WorkflowPreset) => Promise<void>
   onRefreshAll: () => Promise<void>
   onToast: (msg: string, isErr?: boolean) => void
 }
@@ -35,10 +40,21 @@ export function PresetsAndAssetsView({
   stylePresets,
   pitfalls,
   onOpenWorkflow,
+  onGachaWorkflow,
   onRefreshAll,
   onToast,
 }: Props) {
-  const [section, setSection] = useState<'workflows' | 'characters' | 'styles' | 'pitfalls'>('workflows')
+  const [section, setSection] = useState<'workflows' | 'characters' | 'styles' | 'plugins' | 'pitfalls'>('workflows')
+  const [plugins, setPlugins] = useState<VideoPluginInfo[]>([])
+  const [pluginsDir, setPluginsDir] = useState('')
+  const [reloadingPlugins, setReloadingPlugins] = useState(false)
+
+  useEffect(() => {
+    api.listPlugins().then((r) => {
+      setPlugins(r.plugins || [])
+      setPluginsDir(r.plugins_dir || '')
+    }).catch(() => {})
+  }, [])
 
   // Upload character form
   const [charName, setCharName] = useState('')
@@ -186,6 +202,7 @@ export function PresetsAndAssetsView({
               ['workflows', '工作流预设', Workflow],
               ['characters', '基础人模', UserCheck],
               ['styles', '造型素材', Palette],
+              ['plugins', '视频插件', Plug],
               ['pitfalls', '避坑台账', ShieldAlert],
             ] as const
           ).map(([k, lbl, Icon]) => (
@@ -237,10 +254,21 @@ export function PresetsAndAssetsView({
                   </details>
                 </div>
                 <div className="flex items-center gap-2 pt-3 border-t border-border">
+                  {onGachaWorkflow && (
+                    <button
+                      type="button"
+                      onClick={() => onGachaWorkflow(wf)}
+                      title="基于此工作流一键跑通抽卡（默认 2 抽）"
+                      className="cursor-pointer inline-flex items-center justify-center gap-1.5 flex-1 py-1.5 rounded-lg bg-primary hover:bg-primary/85 text-primary-foreground text-xs font-medium"
+                    >
+                      <Wand2 className="w-3.5 h-3.5" />
+                      一键抽卡
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onOpenWorkflow(wf)}
-                    className="cursor-pointer flex-1 py-1.5 rounded-lg bg-primary hover:bg-primary/85 text-primary-foreground text-xs font-medium"
+                    className="cursor-pointer flex-1 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-foreground text-xs font-medium"
                   >
                     载入到画布
                   </button>
@@ -720,6 +748,124 @@ export function PresetsAndAssetsView({
                   ))}
                 </tbody>
               </table>
+            </div>
+          </div>
+        )}
+
+        {section === 'plugins' && (
+          <div className="space-y-5 max-w-6xl">
+            <div className="rounded-2xl bg-card border border-border p-4 flex items-center justify-between gap-4 flex-wrap">
+              <div className="space-y-1">
+                <div className="text-sm font-semibold text-foreground flex items-center gap-2">
+                  <Plug className="w-4 h-4 text-info" />
+                  可热插拔视频处理插件系统（共 {plugins.length} 个插件）
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  所有视频解析、压制、抽帧、爆款拆解、表情切格与元数据封装均已解耦为独立可插拔插件，支持随时开关或向目录放入自定义 `.py` 插件后热重载生效。
+                </p>
+                {pluginsDir && (
+                  <div className="text-[11px] font-mono text-muted-foreground">
+                    插件目录：{pluginsDir}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={reloadingPlugins}
+                onClick={async () => {
+                  setReloadingPlugins(true)
+                  try {
+                    const res = await api.reloadPlugins()
+                    setPlugins(res.plugins || [])
+                    setPluginsDir(res.plugins_dir || '')
+                    onToast(`已热重载插件目录，共发现 ${res.plugins.length} 个视频处理插件`)
+                  } catch (err: any) {
+                    onToast(err.message || '热重载失败', true)
+                  } finally {
+                    setReloadingPlugins(false)
+                  }
+                }}
+                className="cursor-pointer inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-primary hover:bg-primary/85 text-primary-foreground text-xs font-semibold disabled:opacity-50"
+              >
+                {reloadingPlugins ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                热重载插件目录
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {plugins.map((pl) => (
+                <div
+                  key={pl.id}
+                  className={`rounded-2xl bg-card border p-4 flex flex-col justify-between gap-3 transition-all ${
+                    pl.enabled ? 'border-border' : 'border-border/60 opacity-70'
+                  }`}
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-semibold text-foreground">{pl.name}</span>
+                          <span className="px-2 py-0.5 rounded-full bg-muted border border-border text-[10px] text-muted-foreground">
+                            {pl.stage_label}
+                          </span>
+                          <span className="font-mono text-[10px] text-muted-foreground">v{pl.version}</span>
+                        </div>
+                        <div className="font-mono text-[11px] text-muted-foreground mt-0.5 truncate">
+                          {pl.id} · {pl.filename}
+                        </div>
+                      </div>
+
+                      {pl.locked_enabled ? (
+                        <span
+                          title="安全策略锁定：本地模型 QA 门禁不可关闭"
+                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-success/10 text-success border border-success/25 text-[11px] font-medium"
+                        >
+                          <Lock className="w-3 h-3" />
+                          安全锁定
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const res = await api.updatePlugin(pl.id, { enabled: !pl.enabled })
+                              setPlugins(res.plugins || [])
+                              onToast(`插件【${pl.name}】已${!pl.enabled ? '插入启用' : '拔出禁用'}`)
+                            } catch (err: any) {
+                              onToast(err.message || '切换插件状态失败', true)
+                            }
+                          }}
+                          className={`cursor-pointer shrink-0 px-3 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                            pl.enabled
+                              ? 'bg-success/10 text-success border-success/30 hover:bg-danger/10 hover:text-danger hover:border-danger/30'
+                              : 'bg-muted text-muted-foreground border-border hover:bg-success/10 hover:text-success'
+                          }`}
+                        >
+                          {pl.enabled ? '已启用 · 点击拔出' : '已禁用 · 点击启用'}
+                        </button>
+                      )}
+                    </div>
+
+                    <p className="text-xs text-muted-foreground leading-relaxed">{pl.description}</p>
+
+                    {pl.error && (
+                      <div className="rounded-lg bg-danger/10 border border-danger/25 px-2.5 py-1.5 text-[11px] text-danger">
+                        {pl.error}
+                      </div>
+                    )}
+                  </div>
+
+                  {Object.keys(pl.config || {}).length > 0 && (
+                    <div className="pt-2.5 border-t border-border flex items-center gap-1.5 flex-wrap text-[11px] font-mono text-muted-foreground">
+                      {Object.entries(pl.config).map(([k, v]) => (
+                        <span key={k} className="px-2 py-0.5 rounded bg-background border border-border">
+                          {k}={String(v)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
           </div>
         )}

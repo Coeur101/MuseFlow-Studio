@@ -188,7 +188,7 @@ export function StudioNode({ id, type, data, selected }: NodeProps) {
         {ntype === 'muse_generate' && (
           <div className="node-facts">
             <span>{similar ? <Image /> : <Film />}{similar ? '图生视频' : '视频编辑'}</span>
-            {d.video_model !== "gemini-omni-1.2-flash" && d.auto_cloud_recover !== false && <span title="超时自动找回"><RotateCcw /><span className="sr-only">超时自动找回</span></span>}
+            {d.video_model !== 'gemini-omni-1.2-flash' && d.auto_cloud_recover !== false && <span title="超时自动找回"><RotateCcw /><span className="sr-only">超时自动找回</span></span>}
             {d.dry_run && <span className="text-warning">模拟</span>}
             {d.reuse_existing_job_id && <span>复用</span>}
           </div>

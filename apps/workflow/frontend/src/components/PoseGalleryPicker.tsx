@@ -7,8 +7,6 @@ import {
   PersonStanding,
   Search,
   Shirt,
-  UserPlus,
-  Users,
 } from 'lucide-react'
 import { api } from '../api'
 import type { PoseGalleryItem } from '../types'
@@ -18,7 +16,6 @@ interface Props {
   pinnedPoses: PoseGalleryItem[]
   onToggleCostume: (item: PoseGalleryItem) => void
   onTogglePose: (item: PoseGalleryItem) => void
-  onImportCharacter: (item: PoseGalleryItem) => Promise<void>
   onPreviewImage: (url: string, title: string) => void
 }
 
@@ -27,15 +24,13 @@ export function PoseGalleryPicker({
   pinnedPoses,
   onToggleCostume,
   onTogglePose,
-  onImportCharacter,
   onPreviewImage,
 }: Props) {
-  const [kind, setKind] = useState<'costume' | 'pose' | 'character'>('costume')
+  const [kind, setKind] = useState<'costume' | 'pose'>('costume')
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
   const [page, setPage] = useState(1)
   const [loading, setLoading] = useState(false)
-  const [importingId, setImportingId] = useState('')
   const [items, setItems] = useState<PoseGalleryItem[]>([])
   const [total, setTotal] = useState(0)
   const [categories, setCategories] = useState<{ name: string; count: number }[]>([])
@@ -69,14 +64,13 @@ export function PoseGalleryPicker({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-      {/* Kind tabs */}
+      {/* Kind tabs: Costumes & Poses only (zero preset character cards) */}
       <div className="p-3 border-b border-border space-y-2.5">
-        <div className="grid grid-cols-3 gap-1 bg-background p-1 rounded-xl border border-border text-xs">
+        <div className="grid grid-cols-2 gap-1 bg-background p-1 rounded-xl border border-border text-xs">
           {(
             [
-              ['costume', '服装库', Shirt],
-              ['pose', '姿势库', PersonStanding],
-              ['character', '原创角色卡', Users],
+              ['costume', '服装穿搭库', Shirt],
+              ['pose', '单人姿势库', PersonStanding],
             ] as const
           ).map(([k, lbl, Icon]) => (
             <button
@@ -87,7 +81,7 @@ export function PoseGalleryPicker({
                 setCategory('')
                 setPage(1)
               }}
-              className={`cursor-pointer py-1.5 rounded-lg font-medium inline-flex items-center justify-center gap-1 transition-colors ${
+              className={`cursor-pointer py-1.5 rounded-lg font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
                 kind === k ? 'bg-foreground text-background' : 'text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -97,7 +91,6 @@ export function PoseGalleryPicker({
           ))}
         </div>
 
-        {/* Search input */}
         <div className="relative">
           <Search className="size-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
           <input
@@ -110,15 +103,12 @@ export function PoseGalleryPicker({
             placeholder={
               kind === 'costume'
                 ? '搜服装：针织 / 百褶裙 / 汉服 / 礼服 / 牛仔...'
-                : kind === 'pose'
-                  ? '搜姿势：站姿 / 正面 / 可爱 / 扭身 / 坐姿...'
-                  : '搜角色卡：日韩 / 国风 / 甜美 / 学院...'
+                : '搜姿势：站姿 / 正面 / 可爱 / 扭身 / 坐姿...'
             }
             className="w-full rounded-xl bg-background border border-border pl-8 pr-3 py-1.5 text-xs text-foreground"
           />
         </div>
 
-        {/* Category filter pills */}
         <div className="flex items-center gap-1 overflow-x-auto pb-0.5 text-[11px]">
           <button
             type="button"
@@ -157,7 +147,7 @@ export function PoseGalleryPicker({
         {loading ? (
           <div className="py-12 flex items-center justify-center gap-2 text-xs text-muted-foreground">
             <Loader2 className="size-4 animate-spin" />
-            正在检索本地 SFW 视觉参考图库...
+            正在检索本地 SFW 服装与姿势图库...
           </div>
         ) : items.length === 0 ? (
           <div className="py-12 text-center text-xs text-muted-foreground">未找到匹配素材，请更换关键词</div>
@@ -167,9 +157,7 @@ export function PoseGalleryPicker({
               const isPinned =
                 kind === 'costume'
                   ? pinnedCostumes.some((x) => x.id === item.id)
-                  : kind === 'pose'
-                    ? pinnedPoses.some((x) => x.id === item.id)
-                    : false
+                  : pinnedPoses.some((x) => x.id === item.id)
               return (
                 <div
                   key={item.id}
@@ -199,36 +187,17 @@ export function PoseGalleryPicker({
                     <div className="text-[11px] font-medium leading-snug line-clamp-2" title={item.title}>
                       {item.title}
                     </div>
-                    {kind === 'character' ? (
-                      <button
-                        type="button"
-                        disabled={importingId === item.id}
-                        onClick={async () => {
-                          setImportingId(item.id)
-                          try {
-                            await onImportCharacter(item)
-                          } finally {
-                            setImportingId('')
-                          }
-                        }}
-                        className="cursor-pointer w-full py-1 rounded-lg border border-border hover:bg-muted text-[11px] font-medium inline-flex items-center justify-center gap-1"
-                      >
-                        {importingId === item.id ? <Loader2 className="size-3 animate-spin" /> : <UserPlus className="size-3" />}
-                        导入为人模
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => (kind === 'costume' ? onToggleCostume(item) : onTogglePose(item))}
-                        className={`cursor-pointer w-full py-1 rounded-lg text-[11px] font-medium border transition-colors ${
-                          isPinned
-                            ? 'bg-foreground text-background border-foreground'
-                            : 'border-border hover:bg-muted text-foreground'
-                        }`}
-                      >
-                        {isPinned ? '取消选中' : kind === 'costume' ? '选为服装参考' : '选为姿势参考'}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => (kind === 'costume' ? onToggleCostume(item) : onTogglePose(item))}
+                      className={`cursor-pointer w-full py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                        isPinned
+                          ? 'bg-foreground text-background border-foreground'
+                          : 'border-border hover:bg-muted text-foreground'
+                      }`}
+                    >
+                      {isPinned ? '取消选中' : kind === 'costume' ? '选为服装参考' : '选为姿势参考'}
+                    </button>
                   </div>
                 </div>
               )

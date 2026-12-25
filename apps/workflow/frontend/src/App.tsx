@@ -74,6 +74,7 @@ export default function App() {
   const [pitfalls, setPitfalls] = useState<PitfallEntry[]>([])
   const [models, setModels] = useState<{ id: string; label: string }[]>([])
   const [clis, setClis] = useState<CliInfo[]>([])
+  const [activeAgent, setActiveAgent] = useState<string>('agy')
 
   const [museOk, setMuseOk] = useState<boolean | null>(null)
   const [cliOk, setCliOk] = useState<{ ok: boolean; label: string } | null>(null)
@@ -168,10 +169,32 @@ export default function App() {
         ok: Boolean(cs.value.ok),
         label: cs.value.ok ? `${cs.value.cli_kind} ${cs.value.version}` : 'CLI 未就绪',
       })
+      if (cs.value.cli_kind) {
+        setActiveAgent(cs.value.cli_kind)
+      }
     }
     if (cl.status === 'fulfilled') setClis(cl.value.clis || [])
     if (md.status === 'fulfilled') setModels(md.value.models || [])
   }, [])
+
+  const handleChangeAgent = useCallback(
+    async (agentId: string) => {
+      const target = clis.find((c) => c.id === agentId)
+      if (!target || !target.installed) return
+      setActiveAgent(agentId)
+      try {
+        await api.saveSettings({
+          gemini_cli_bin: target.resolved || target.bin,
+          ...(agentId !== 'agy' ? { gemini_model: '' } : {}),
+        })
+        await refreshHealth()
+        showToast(`已切换本地 Agent：${target.label} (${target.version})`)
+      } catch (err: any) {
+        showToast(err.message || '切换本地 Agent 失败', true)
+      }
+    },
+    [clis, refreshHealth, showToast],
+  )
 
   useEffect(() => {
     refreshCore().catch(() => showToast('工作台数据加载失败，请检查本地服务后刷新页面', true))
@@ -351,11 +374,64 @@ export default function App() {
   }
 
   const handleOpenGachaCardInCanvas = (card: GachaCard, batch: GachaBatch) => {
+    if (batch.workflow_id) setActiveWorkflowId(batch.workflow_id)
     setNodes(structuredClone(card.nodes || []))
     setEdges(structuredClone(card.edges || []))
     setActiveRun(null)
     setTab('canvas')
-    showToast(`已将【${card.title}】的配置载入高级工作流画布（${batch.mode === 'similar_type' ? '同类二创' : '爆款复刻'}）`)
+    showToast(`已将【${card.title}】的工作流节点载入画布（来源：${batch.workflow_name || batch.id}）`)
+  }
+
+  const handleOpenWorkflowById = async (workflowId: string) => {
+    let target = workflows.find((w) => w.id === workflowId)
+    if (!target) {
+      try {
+        const res = await api.listWorkflows()
+        setWorkflows(res.workflows || [])
+        target = (res.workflows || []).find((w) => w.id === workflowId)
+      } catch {
+        // silent
+      }
+    }
+    if (!target) {
+      showToast('未找到对应工作流（可能已被删除）', true)
+      return
+    }
+    applyWorkflowToCanvas(target)
+    setTab('canvas')
+    showToast(`已打开工作流：${target.name}`)
+  }
+
+  const handleGachaCurrentWorkflow = async (count = 2) => {
+    try {
+      const cur = workflows.find((w) => w.id === activeWorkflowId)
+      let wfId = activeWorkflowId
+      let wfName = cur?.name || '自定义工作流'
+      if (!wfId) {
+        const created = await api.createWorkflow({
+          name: `画布工作流 (${new Date().toLocaleTimeString('zh-CN', { hour12: false })})`,
+          description: '从工作流画布一键抽卡自动保存',
+          tags: ['画布抽卡'],
+          nodes,
+          edges,
+        })
+        wfId = created.workflow.id
+        wfName = created.workflow.name
+        setWorkflows((prev) => [created.workflow, ...prev])
+        setActiveWorkflowId(wfId)
+      }
+      const res = await api.runWorkflowGacha(wfId, {
+        nodes,
+        edges,
+        workflow_name: wfName,
+        count,
+      })
+      setGachaBatches((prev) => [res.batch, ...prev.filter((b) => b.id !== res.batch.id)])
+      setTab('auto')
+      showToast(`已基于工作流「${wfName}」一键启动 ${res.batch.count} 张抽卡`)
+    } catch (err: any) {
+      showToast(err.message || '基于当前工作流一键抽卡失败', true)
+    }
   }
 
   const navItems: { id: NavTab; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[] = [
@@ -399,7 +475,6 @@ export default function App() {
             }}>
             {dark ? <Sun /> : <Moon />}
           </IconAction>
-          <a className="tool text-xs" href="/api/service-admin" target="_blank" rel="noopener noreferrer">服务管理 ↗</a>
           <button type="button" className="tool relative settings-trigger" aria-label="设置" onClick={() => setSettingsOpen(true)}
             title={'设置 · Muse2API ' + (museOk == null ? '检测中' : museOk ? '在线' : '离线') + ' · ' + (cliOk?.label || 'CLI 检测中')}>
             <Settings />
@@ -412,9 +487,20 @@ export default function App() {
           <AutoStudioView
             candidates={candidates}
             characters={characters}
+            clis={clis}
+            activeAgent={activeAgent}
+            onChangeAgent={handleChangeAgent}
             stylePresets={stylePresets}
             batches={gachaBatches}
             onBatchesChange={setGachaBatches}
+            onWorkflowCreated={(wf) => {
+              setWorkflows((prev) => [wf, ...prev.filter((x) => x.id !== wf.id)])
+            }}
+            onOpenWorkflowById={handleOpenWorkflowById}
+            onRefreshWorkflows={async () => {
+              const r = await api.listWorkflows()
+              setWorkflows(r.workflows || [])
+            }}
             onRefreshCharacters={async () => {
               const r = await api.listCharacters()
               setCharacters(r.characters || [])
@@ -454,6 +540,7 @@ export default function App() {
             onSelectWorkflow={applyWorkflowToCanvas}
             onSaveWorkflow={handleSaveWorkflow}
             onRunWorkflow={handleRunWorkflow}
+            onGachaWorkflow={handleGachaCurrentWorkflow}
             onCancelRun={handleCancelRun}
             onRefreshCharacters={async () => {
               const r = await api.listCharacters()
@@ -503,6 +590,16 @@ export default function App() {
               applyWorkflowToCanvas(wf)
               setTab('canvas')
               showToast(`已载入预设：${wf.name}`)
+            }}
+            onGachaWorkflow={async (wf) => {
+              try {
+                const res = await api.runWorkflowGacha(wf.id, { count: 2 })
+                setGachaBatches((prev) => [res.batch, ...prev.filter((b) => b.id !== res.batch.id)])
+                setTab('auto')
+                showToast(`已基于工作流「${wf.name}」一键启动 ${res.batch.count} 张抽卡`)
+              } catch (err: any) {
+                showToast(err.message || '一键抽卡失败（可先载入画布检查参考视频与节点配置）', true)
+              }
             }}
             onRefreshAll={refreshCore}
             onToast={showToast}
