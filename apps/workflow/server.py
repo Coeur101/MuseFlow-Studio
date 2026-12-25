@@ -49,17 +49,22 @@ from core.preset_store import (
     PresetStore,
 )
 from core.video_ops import (
+    audit_mp4_c2pa,
     inject_iphone18pro_metadata,
     load_asset_index,
     make_contact_sheet,
     probe_video,
     register_asset,
     slice_expression_grid,
+    strip_c2pa_from_mp4,
     summarize_video,
 )
 from core.chat_director import WorkflowChatDirector
+from core.expression_motion_store import ExpressionMotionStore
 from core.gacha_engine import GachaBatchEngine
+from core.plugin_manager import PluginDisabledError, PluginManager
 from core.pose_gallery import PoseGalleryStore
+from core.viral_analyzer import analyze_viral_video_with_skill
 from core.workflow_engine import WorkflowEngine
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -70,6 +75,8 @@ DATA_DIR = BASE_DIR / "data"
 CHARACTERS_DIR = DATA_DIR / "characters"
 JOBS_DIR = DATA_DIR / "jobs"
 WORKFLOW_RUNS_DIR = DATA_DIR / "workflow_runs"
+ANALYSES_DIR = DATA_DIR / "analyses"
+EXPRESSION_MOTIONS_DIR = DATA_DIR / "expression_motion_clips"
 INPUTS_DIR = BASE_DIR / "inputs"
 OUTPUTS_DIR = BASE_DIR / "outputs"
 
@@ -86,9 +93,19 @@ MUSE_MEDIA_LAST_ERROR = ""
 PITFALLS = PitfallStore(DATA_DIR)
 PRESETS = PresetStore(DATA_DIR)
 POSE_GALLERY = PoseGalleryStore(DATA_DIR)
+PLUGINS = PluginManager(BASE_DIR / "plugins", DATA_DIR, BASE_DIR)
+EXPRESSION_MOTIONS: ExpressionMotionStore | None = None
 WORKFLOW_ENGINE: WorkflowEngine | None = None
 GACHA_ENGINE: GachaBatchEngine | None = None
 CHAT_DIRECTOR: WorkflowChatDirector | None = None
+
+
+def get_expression_motions() -> ExpressionMotionStore:
+    global EXPRESSION_MOTIONS
+    if EXPRESSION_MOTIONS is None:
+        ensure_dirs()
+        EXPRESSION_MOTIONS = ExpressionMotionStore(DATA_DIR, path_to_web_url, plugins=PLUGINS)
+    return EXPRESSION_MOTIONS
 
 
 def now_iso() -> str:
@@ -96,7 +113,7 @@ def now_iso() -> str:
 
 
 def ensure_dirs() -> None:
-    for d in (DATA_DIR, CHARACTERS_DIR, JOBS_DIR, WORKFLOW_RUNS_DIR, INPUTS_DIR, OUTPUTS_DIR):
+    for d in (DATA_DIR, CHARACTERS_DIR, JOBS_DIR, WORKFLOW_RUNS_DIR, ANALYSES_DIR, EXPRESSION_MOTIONS_DIR, INPUTS_DIR, OUTPUTS_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -121,6 +138,8 @@ def get_workflow_engine() -> WorkflowEngine:
             path_to_web_url_fn=path_to_web_url,
             fetch_muse_media_fn=_fetch_muse_media_live,
             load_muse_media_cache_fn=_load_muse_media_cache,
+            plugins=PLUGINS,
+            expression_motions=get_expression_motions(),
         )
     return WORKFLOW_ENGINE
 
@@ -134,9 +153,12 @@ def get_gacha_engine() -> GachaBatchEngine:
             outputs_dir=OUTPUTS_DIR,
             presets=PRESETS,
             pose_gallery=POSE_GALLERY,
+            plugins=PLUGINS,
+            expression_motions=get_expression_motions(),
             get_workflow_engine_fn=get_workflow_engine,
             list_characters_fn=list_all_characters,
             load_state_fn=load_state,
+            load_settings_fn=load_settings,
             path_to_web_url_fn=path_to_web_url,
         )
     return GACHA_ENGINE
@@ -149,6 +171,8 @@ def get_chat_director() -> WorkflowChatDirector:
         CHAT_DIRECTOR = WorkflowChatDirector(
             data_dir=DATA_DIR,
             pose_gallery=POSE_GALLERY,
+            presets=PRESETS,
+            expression_motions=get_expression_motions(),
             get_gacha_engine_fn=get_gacha_engine,
             list_characters_fn=list_all_characters,
             load_state_fn=load_state,
@@ -413,6 +437,8 @@ def path_to_web_url(local_path: str) -> str:
         ("characters", CHARACTERS_DIR.resolve()),
         ("jobs", JOBS_DIR.resolve()),
         ("workflow_runs", WORKFLOW_RUNS_DIR.resolve()),
+        ("analyses", ANALYSES_DIR.resolve()),
+        ("expression_motions", EXPRESSION_MOTIONS_DIR.resolve()),
         ("resources", RESOURCES_DIR.resolve()),
     )
     for prefix, base in roots:
@@ -552,14 +578,25 @@ def _finalize_approved_job(
         shutter=shutter,
         iso=iso,
     )
+    c2pa_report = None
+    if PLUGINS.is_enabled("c2pa_metadata_stripper"):
+        if log_fn:
+            log_fn("[最后一步 · 清除 C2PA] 正在无损清除 C2PA/JUMBF/XMP 与 SEI 溯源凭证...")
+        c2pa_report = PLUGINS.invoke(
+            "c2pa_metadata_stripper",
+            {"in_path": str(final_out), "out_path": str(final_out), "preserve_clean_apple_tags": True},
+        )
+        if log_fn:
+            log_fn(f"[C2PA 清除完成] {c2pa_report.get('summary_zh', '0 残留')}")
     qa_model = ver.get("model") or "local-cli"
+    c2pa_note = " | C2PA已清除(0残留)" if (c2pa_report and (c2pa_report.get("after") or {}).get("clean")) else ""
     rec = register_asset(
         OUTPUTS_DIR,
         final_out,
         role="output",
         outfit=job.get("outfit_label") or "Muse 成品",
         source_ref=job.get("candidate_title") or "",
-        notes=f"人模:{job.get('character_name')} | 本地模型({qa_model}) 6/6 PASS 自动封装 iPhone 18 Pro 元数据",
+        notes=f"人模:{job.get('character_name')} | 本地模型({qa_model}) 6/6 PASS 自动封装 iPhone 18 Pro 元数据{c2pa_note}",
     )
     with STATE_LOCK:
         s2 = load_state()
@@ -829,6 +866,8 @@ def _recover_job_from_muse_cloud(
     job = next((j for j in st["jobs"] if j["id"] == job_id), None)
     if not job:
         raise RuntimeError("任务不存在")
+    if job.get("video_model") == OMNI:
+        raise RuntimeError("Google Flow 任务不支持从 Muse 云端恢复")
 
     job_dir = JOBS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -850,8 +889,6 @@ def _recover_job_from_muse_cloud(
         except Exception as exc:  # noqa: BLE001
             log_fn(f"[核查任务 {task_id}] 无法直接拉取 /content ({exc})，改查 Muse 云端成品目录...")
 
-    if job.get("video_model") == OMNI:
-        raise RuntimeError("Flow 仅按原任务 ID 恢复，禁止匹配 Muse 云端视频")
     # 路径 2：扫描 Muse 云端最新生成的复刻视频（支持指定文件名、对比提交前快照，或取最新 30 分钟内 video-projects）
     target_name = cloud_name.strip()
     target_folder = folder.strip() or "workspace/imagine_media"
@@ -995,6 +1032,7 @@ def _run_job_worker(job_id: str) -> None:
             else None
         )
         client.run_video_edit(
+            **video_options(job, job["duration"], job["aspect_ratio"]),
             video_path=vid_arg,
             face_path=Path(job["character_path"]),
             prompt=job["prompt"],
@@ -1003,7 +1041,6 @@ def _run_job_worker(job_id: str) -> None:
             output_path=raw_out,
             log_fn=log_fn,
             generation_mode=gen_mode,
-            **video_options(job, job["duration"], job["aspect_ratio"]),
             on_task_created=_on_task_created,
         )
         _finish_raw_video_and_qa(job_id, raw_out, log_fn, auto_qa=True)
@@ -1206,11 +1243,6 @@ class StandaloneHandler(BaseHTTPRequestHandler):
     def _require_local_client(self) -> bool:
         """强制仅限本机环回访问（127.0.0.1 / ::1），拒绝一切局域网或公网连接。"""
         ip = (self.client_address[0] or "").strip()
-        host = self.headers.get("Host", "")
-        allowed = (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}")
-        if host not in allowed or self.headers.get("Origin", "http://" + host) != "http://" + host:
-            self.send_json({"error": "仅限本机同源访问"}, status=403)
-            return False
         if ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
             self.send_json(
                 {"error": "本地安全锁已启用：本工作台仅允许本机 127.0.0.1 访问，禁止上线或局域网外访。"},
@@ -1226,10 +1258,7 @@ class StandaloneHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        try:
-            self.wfile.write(body)
-        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
-            return
+        self.wfile.write(body)
 
     def read_json(self) -> dict:
         n = int(self.headers.get("Content-Length", "0") or "0")
@@ -1293,6 +1322,8 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             "characters": CHARACTERS_DIR.resolve(),
             "jobs": JOBS_DIR.resolve(),
             "workflow_runs": WORKFLOW_RUNS_DIR.resolve(),
+            "analyses": ANALYSES_DIR.resolve(),
+            "expression_motions": EXPRESSION_MOTIONS_DIR.resolve(),
             "resources": RESOURCES_DIR.resolve(),
         }
         base = root_map.get(parts[0])
@@ -1346,11 +1377,6 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 return
             self.serve_file(fp)
             return
-        if path == "/api/service-admin":
-            self.send_response(302)
-            self.send_header("Location", f"http://127.0.0.1:{int(os.environ.get('MUSE2API_PORT', '18610'))}/")
-            self.end_headers()
-            return
         if path == "/api/health":
             self.send_json(
                 {
@@ -1363,7 +1389,9 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/cli/detect":
-            self.send_json({"ok": True, "clis": detect_available_clis()})
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            refresh = str((qs.get("refresh") or ["0"])[0]) in ("1", "true", "yes")
+            self.send_json({"ok": True, "clis": detect_available_clis(refresh=refresh)})
             return
         if path == "/api/workflows":
             self.send_json({"ok": True, "workflows": PRESETS.list_workflows()})
@@ -1503,8 +1531,11 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             self.send_json(check_gemini_cli(s["gemini_cli_bin"]))
             return
         if path == "/api/gemini/models":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             s = load_settings()
-            self.send_json({"models": list_agy_models(s["gemini_cli_bin"])})
+            q_bin = str((qs.get("cli_bin") or [""])[0]).strip() or s["gemini_cli_bin"]
+            q_prov = str((qs.get("cli_provider") or [""])[0]).strip()
+            self.send_json({"models": list_agy_models(q_bin, cli_provider=q_prov)})
             return
         if path == "/api/muse/status":
             try:
@@ -1606,6 +1637,11 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 row = dict(c)
                 row["video_url"] = path_to_web_url(c.get("local_video", ""))
                 row["sheet_url"] = path_to_web_url(c.get("sheet_path", ""))
+                if isinstance(row.get("breakdown"), dict):
+                    bd = dict(row["breakdown"])
+                    bd["keyframes_url"] = path_to_web_url(bd.get("keyframes_sheet_path", ""))
+                    bd["timeline_url"] = path_to_web_url(bd.get("timeline_sheet_path", ""))
+                    row["breakdown"] = bd
                 items.append(row)
             self.send_json({"candidates": items, "last_muse_sync": st.get("last_muse_sync")})
             return
@@ -1646,6 +1682,12 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/director/history":
             self.send_json({"ok": True, "messages": get_chat_director().list_history()})
+            return
+        if path == "/api/plugins":
+            self.send_json({"ok": True, "plugins": PLUGINS.list_plugins(), "plugins_dir": str(PLUGINS.plugins_dir)})
+            return
+        if path == "/api/expression-motions":
+            self.send_json({"ok": True, **get_expression_motions().list_library()})
             return
         if path == "/api/jobs":
             st = load_state()
@@ -1692,6 +1734,31 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "工作流预设不存在"}, status=404)
                 return
             self.send_json({"ok": True, "workflow": wf})
+            return
+
+        m_wf_gacha = re.match(r"^/api/workflows/([^/]+)/gacha$", path)
+        if m_wf_gacha:
+            wf_id = m_wf_gacha.group(1)
+            try:
+                batch = get_gacha_engine().start_batch_from_workflow(
+                    wf_id,
+                    nodes=body.get("nodes") if isinstance(body.get("nodes"), list) else None,
+                    edges=body.get("edges") if isinstance(body.get("edges"), list) else None,
+                    workflow_name=str(body.get("workflow_name") or ""),
+                    count=max(1, min(4, int(body.get("count") or 2))),
+                    costume_refs=body.get("costume_refs") if isinstance(body.get("costume_refs"), list) else None,
+                    pose_refs=body.get("pose_refs") if isinstance(body.get("pose_refs"), list) else None,
+                    motion_ids=[str(x).strip() for x in (body.get("motion_ids") or []) if str(x).strip()] or None,
+                    cli_provider=str(body.get("cli_provider") or "").strip(),
+                    dry_run=bool(body["dry_run"]) if "dry_run" in body and body["dry_run"] is not None else None,
+                    prompt_engine=str(body.get("prompt_engine") or "").strip().lower(),
+                    idea_override=str(body.get("idea") or "").strip(),
+                    video_model=str(body.get("video_model") or "").strip(),
+                    video_resolution=str(body.get("video_resolution") or "").strip(),
+                )
+                self.send_json({"ok": True, "batch": batch})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
             return
 
         if path == "/api/workflows/run":
@@ -1770,35 +1837,139 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": str(exc)}, status=400)
             return
 
-        if path == "/api/pose-gallery/import-character":
-            item_id = str(body.get("id") or "").strip()
-            item = POSE_GALLERY.get_item(item_id)
-            if not item or item.get("kind") != "character":
-                self.send_json({"error": "未找到对应的原创角色设定卡"}, status=404)
+        m_cand_analyze = re.match(r"^/api/candidates/([^/]+)/analyze$", path)
+        if m_cand_analyze:
+            cid = m_cand_analyze.group(1)
+            st = load_state()
+            cand = next((c for c in st.get("candidates", []) if c.get("id") == cid), None)
+            if not cand or not cand.get("local_video") or not Path(cand["local_video"]).exists():
+                self.send_json({"error": "未找到已下载完成的爆款视频，请先等待解析下载完成"}, status=404)
+                return
+            force = bool(body.get("force", False))
+            if not force and isinstance(cand.get("breakdown"), dict) and cand["breakdown"].get("analysis"):
+                bd = dict(cand["breakdown"])
+                bd["keyframes_url"] = path_to_web_url(bd.get("keyframes_sheet_path", ""))
+                bd["timeline_url"] = path_to_web_url(bd.get("timeline_sheet_path", ""))
+                self.send_json({"ok": True, "cached": True, "breakdown": bd})
+                return
+            s = load_settings()
+            try:
+                bd = PLUGINS.invoke(
+                    "viral_deconstructor",
+                    {
+                        "video_path": str(cand["local_video"]),
+                        "out_dir": str(ANALYSES_DIR / cid),
+                        "title": str(cand.get("title") or cand.get("id") or "爆款视频"),
+                        "cli_bin": s["gemini_cli_bin"],
+                        "model": s["gemini_model"],
+                    },
+                )["breakdown"]
+                with STATE_LOCK:
+                    s2 = load_state()
+                    target = next((x for x in s2.get("candidates", []) if x.get("id") == cid), None)
+                    if target:
+                        target["breakdown"] = bd
+                        save_state(s2)
+                bd_out = dict(bd)
+                bd_out["keyframes_url"] = path_to_web_url(bd.get("keyframes_sheet_path", ""))
+                bd_out["timeline_url"] = path_to_web_url(bd.get("timeline_sheet_path", ""))
+                self.send_json({"ok": True, "cached": False, "breakdown": bd_out})
+            except PluginDisabledError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=403)
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if path == "/api/plugins/reload":
+            plugins = PLUGINS.reload()
+            self.send_json({"ok": True, "plugins": plugins, "plugins_dir": str(PLUGINS.plugins_dir)})
+            return
+
+        m_out_c2pa = re.match(r"^/api/outputs/([^/]+)/strip-c2pa$", path)
+        if m_out_c2pa:
+            asset_id = m_out_c2pa.group(1)
+            catalog = load_asset_index(OUTPUTS_DIR)
+            asset = next((a for a in (catalog.get("assets") or []) if a.get("id") == asset_id), None)
+            if not asset or not asset.get("path") or not Path(asset["path"]).exists():
+                self.send_json({"ok": False, "error": "成品视频不存在"}, status=404)
                 return
             try:
-                jpg_path = POSE_GALLERY.ensure_jpeg_for_muse(item["img_rel"])
-                cid = f"char_{uuid.uuid4().hex[:8]}"
-                opt_f = CHARACTERS_DIR / f"{cid}_opt.jpg"
-                opt_f.write_bytes(jpg_path.read_bytes())
-                rec = {
-                    "id": cid,
-                    "name": f"角色卡 · {item['title'][:18]}",
-                    "layout_type": "four_panel",
-                    "is_default": False,
-                    "path": str(opt_f),
-                    "preview_url": path_to_web_url(str(opt_f)),
-                    "identity_desc": item.get("prompt_hint") or item.get("summary_zh") or "",
-                    "created_at": now_iso(),
-                }
-                with STATE_LOCK:
-                    st = load_state()
-                    st.setdefault("characters", []).insert(0, rec)
-                    save_state(st)
-                hydrated = next((c for c in list_all_characters() if c["id"] == cid), rec)
-                self.send_json({"ok": True, "character": hydrated})
+                fp = Path(asset["path"])
+                if PLUGINS.is_enabled("c2pa_metadata_stripper"):
+                    rep = PLUGINS.invoke(
+                        "c2pa_metadata_stripper",
+                        {"in_path": str(fp), "out_path": str(fp), "preserve_clean_apple_tags": True},
+                    )
+                else:
+                    rep = strip_c2pa_from_mp4(fp, fp, preserve_clean_apple_tags=True)
+                notes = str(asset.get("notes") or "")
+                if "C2PA已清除" not in notes:
+                    notes = (notes + " | C2PA已清除(0残留)").strip(" |")
+                rec = register_asset(
+                    OUTPUTS_DIR,
+                    fp,
+                    role=str(asset.get("role") or "output"),
+                    outfit=str(asset.get("outfit") or ""),
+                    source_ref=str(asset.get("source_ref") or ""),
+                    notes=notes,
+                )
+                self.send_json({"ok": True, "asset": rec, "c2pa_report": rep})
             except Exception as exc:  # noqa: BLE001
-                self.send_json({"ok": False, "error": str(exc)}, status=502)
+                self.send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if path == "/api/expression-motions/synthesize":
+            try:
+                m_ids = [str(x).strip() for x in (body.get("motion_ids") or []) if str(x).strip()]
+                dur = max(4.0, min(30.0, float(body.get("duration") or 10.0)))
+                viv = str(body.get("vivacity_level") or "natural")
+                items = get_expression_motions().get_items_by_ids(m_ids)
+                if PLUGINS.is_enabled("expression_motion_synthesizer"):
+                    syn = PLUGINS.invoke(
+                        "expression_motion_synthesizer",
+                        {"items": items, "duration": dur, "vivacity_level": viv},
+                    )
+                else:
+                    syn = {"timeline_zh": "表情动作合成插件当前已禁用，请在『视频插件』中开启", "prompt_block_en": "", "segments": []}
+                self.send_json({"ok": True, "items": items, **syn})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            return
+
+        if path == "/api/expression-motions/upload":
+            try:
+                item = get_expression_motions().upload_motion_video(
+                    name=str(body.get("name") or "").strip(),
+                    data_url=str(body.get("data_url") or ""),
+                    filename=str(body.get("filename") or "motion.mp4"),
+                    category=str(body.get("category") or "真人驱动视频"),
+                    beat_arc_zh=str(body.get("beat_arc_zh") or ""),
+                    tags=body.get("tags") if isinstance(body.get("tags"), list) else None,
+                )
+                self.send_json({"ok": True, "item": item, **get_expression_motions().list_library()})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            return
+
+        if path == "/api/expression-motions/clip-candidate":
+            try:
+                cid = str(body.get("candidate_id") or "").strip()
+                st = load_state()
+                cand = next((c for c in st.get("candidates", []) if c.get("id") == cid), None)
+                if not cand or not cand.get("local_video") or not Path(cand["local_video"]).exists():
+                    self.send_json({"ok": False, "error": "未找到对应的已下载爆款视频"}, status=404)
+                    return
+                item = get_expression_motions().clip_from_video(
+                    source_video_path=Path(cand["local_video"]),
+                    name=str(body.get("name") or "").strip(),
+                    start_sec=float(body.get("start_sec") or 0.0),
+                    duration_sec=float(body.get("duration_sec") or 6.0),
+                    beat_arc_zh=str(body.get("beat_arc_zh") or ""),
+                    source_title=str(cand.get("title") or cand.get("id") or ""),
+                )
+                self.send_json({"ok": True, "item": item, **get_expression_motions().list_library()})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
             return
 
         if path == "/api/presets/custom":
@@ -2105,7 +2276,10 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                         stderr=subprocess.DEVNULL,
                     )
                     tile_dir = CHARACTERS_DIR / f"{cid}_expr"
-                    expr_tiles = slice_expression_grid(sheet_out, tile_dir, cols=cols, rows=rows, labels=body.get("labels"))
+                    expr_tiles = PLUGINS.invoke(
+                        "expression_grid_slicer",
+                        {"src_image_path": str(sheet_out), "out_dir": str(tile_dir), "cols": cols, "rows": rows, "labels": body.get("labels")},
+                    )["tiles"]
                     # 主锚点 @Image1 直接选用第 1 格高清干净单人图（彻底避免把 8 宫格直接传给 Muse 引发分屏）
                     primary_idx = max(0, min(len(expr_tiles) - 1, int(body.get("primary_tile_index") or 0)))
                     if expr_tiles:
@@ -2179,13 +2353,16 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                new_tiles = slice_expression_grid(
-                    target_src,
-                    tile_dir,
-                    cols=cols,
-                    rows=rows,
-                    labels=body.get("labels") if isinstance(body.get("labels"), list) else None,
-                )
+                new_tiles = PLUGINS.invoke(
+                    "expression_grid_slicer",
+                    {
+                        "src_image_path": str(target_src),
+                        "out_dir": str(tile_dir),
+                        "cols": cols,
+                        "rows": rows,
+                        "labels": body.get("labels") if isinstance(body.get("labels"), list) else None,
+                    },
+                )["tiles"]
                 if not replace:
                     # 追加单张表情图时重命名避免覆盖旧文件
                     renamed = []
@@ -2449,9 +2626,9 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 "outfit_label": str(body.get("outfit_label") or outfit_text[:40]),
                 "duration": duration,
                 "aspect_ratio": aspect_ratio,
-                "prompt": prompt_text,
                 "video_model": body.get("video_model") or "muse-video-2.0",
                 "video_resolution": body.get("video_resolution") or "720p",
+                "prompt": prompt_text,
                 "muse_task_id": "",
                 "status": "queued",
                 "logs": [],
@@ -2601,6 +2778,22 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "entry": entry})
             return
 
+        m_plug = re.match(r"^/api/plugins/([^/]+)$", path)
+        if m_plug:
+            body = self.read_json()
+            try:
+                updated = PLUGINS.set_plugin_state(
+                    m_plug.group(1),
+                    enabled=body["enabled"] if "enabled" in body else None,
+                    config=body.get("config") if isinstance(body.get("config"), dict) else None,
+                )
+                self.send_json({"ok": True, "plugin": updated, "plugins": PLUGINS.list_plugins()})
+            except PermissionError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=403)
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            return
+
         m = re.match(r"^/api/candidates/([^/]+)$", path)
         if not m:
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -2624,6 +2817,15 @@ class StandaloneHandler(BaseHTTPRequestHandler):
         if path == "/api/director/history":
             get_chat_director().clear_history()
             self.send_json({"ok": True})
+            return
+
+        m_em = re.match(r"^/api/expression-motions/([^/]+)$", path)
+        if m_em:
+            ok, err = get_expression_motions().delete_item(m_em.group(1))
+            if not ok:
+                self.send_json({"ok": False, "error": err}, status=400)
+                return
+            self.send_json({"ok": True, **get_expression_motions().list_library()})
             return
 
         m_wf = re.match(r"^/api/workflows/([^/]+)$", path)

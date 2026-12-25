@@ -2,8 +2,8 @@
 """全流程自动抽卡引擎（零拖拽：选人模 + 选复刻/二创想法 -> 自动写词、生成、本地模型 6 关验收 -> 抽卡选片封装入库）。"""
 
 from __future__ import annotations
-from .muse_client import OMNI, video_options
 
+import copy
 import datetime
 import json
 import re
@@ -13,13 +13,56 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from .gemini_cli import compute_file_sha256
+from .gemini_cli import compute_file_sha256, detect_cli_kind, get_default_prompt_templates
+from .muse_client import OMNI, video_options
 from .pose_gallery import PoseGalleryStore
 from .preset_store import PresetStore
-from .video_ops import inject_iphone18pro_metadata, register_asset
+from .video_ops import inject_iphone18pro_metadata, register_asset, strip_c2pa_from_mp4
 from .workflow_engine import WorkflowEngine
 
 MAX_STORED_BATCHES = 40
+
+NODE_TYPE_ORDER = [
+    "viral_source",
+    "muse_cloud_source",
+    "character_model",
+    "style_transform",
+    "cli_prompt",
+    "muse_generate",
+    "local_model_qa",
+    "metadata_package",
+]
+
+NODE_TYPE_SHORT_ZH = {
+    "viral_source": "爆款视频源",
+    "muse_cloud_source": "云端素材源",
+    "character_model": "人模锁定",
+    "style_transform": "复刻与创作策略",
+    "cli_prompt": "本地CLI写词",
+    "muse_generate": "Muse生成",
+    "local_model_qa": "本地模型6关QA",
+    "metadata_package": "iPhone封装入库",
+}
+
+
+def _find_node(nodes: list[dict], node_type: str) -> dict | None:
+    return next((n for n in (nodes or []) if n.get("type") == node_type), None)
+
+
+def _summarize_workflow_nodes(nodes: list[dict]) -> list[str]:
+    ordered = sorted(
+        (n for n in (nodes or []) if isinstance(n, dict)),
+        key=lambda n: (
+            NODE_TYPE_ORDER.index(n.get("type")) if n.get("type") in NODE_TYPE_ORDER else 99,
+            (n.get("position") or {}).get("x", 0),
+        ),
+    )
+    labels: list[str] = []
+    for n in ordered:
+        lbl = str((n.get("data") or {}).get("label") or "").strip()
+        short = NODE_TYPE_SHORT_ZH.get(str(n.get("type") or ""), "")
+        labels.append(lbl or short or str(n.get("type") or "节点"))
+    return labels
 
 
 def _now_iso() -> str:
@@ -36,18 +79,24 @@ class GachaBatchEngine:
         outputs_dir: Path,
         presets: PresetStore,
         pose_gallery: PoseGalleryStore | None = None,
+        plugins=None,
+        expression_motions=None,
         get_workflow_engine_fn: Callable[[], WorkflowEngine],
         list_characters_fn: Callable[[], list[dict]],
         load_state_fn: Callable[[], dict],
+        load_settings_fn: Callable[[], dict] | None = None,
         path_to_web_url_fn: Callable[[str], str],
     ) -> None:
         self.data_dir = data_dir
         self.outputs_dir = outputs_dir
         self.presets = presets
         self.pose_gallery = pose_gallery
+        self.plugins = plugins
+        self.expression_motions = expression_motions
         self.get_workflow_engine = get_workflow_engine_fn
         self.list_characters = list_characters_fn
         self.load_state = load_state_fn
+        self.load_settings = load_settings_fn
         self.path_to_web_url = path_to_web_url_fn
 
         self.batches_file = data_dir / "gacha_batches.json"
@@ -170,7 +219,17 @@ class GachaBatchEngine:
                 [tiles[0]["id"], tiles[3]["id"]],  # 自然放松 + 眨眼
             ]
 
-        # 预先把用户或 AI 导演选中的图库服装/姿势原图转为本地 JPEG（兼容 Muse 上传）
+        # 仅解析元数据与已缓存在本地的 JPEG（绝不阻塞对话建流 / 启动抽卡 HTTP 请求；未缓存图在后台抽卡线程中按需拉取）
+        def _resolve_cached_jpg(rel: str) -> str:
+            if not rel or not self.pose_gallery:
+                return ""
+            try:
+                safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", rel.lstrip("/"))
+                cand = self.pose_gallery.asset_cache_dir / f"{Path(safe).stem}_muse.jpg"
+                return str(cand) if cand.exists() and cand.stat().st_size > 100 else ""
+            except Exception:  # noqa: BLE001
+                return ""
+
         resolved_costumes: list[dict] = []
         for cref in (costume_refs or []):
             if not isinstance(cref, dict):
@@ -181,13 +240,7 @@ class GachaBatchEngine:
                 if found:
                     item = found
             rel = str(item.get("img_rel") or item.get("thumb_rel") or "")
-            local_jpg = ""
-            if rel and self.pose_gallery:
-                try:
-                    local_jpg = str(self.pose_gallery.ensure_jpeg_for_muse(rel))
-                except Exception:  # noqa: BLE001
-                    local_jpg = ""
-            resolved_costumes.append({**item, "local_jpg": local_jpg})
+            resolved_costumes.append({**item, "ref_rel": rel, "local_jpg": _resolve_cached_jpg(rel)})
 
         resolved_poses: list[dict] = []
         for pref in (pose_refs or []):
@@ -199,13 +252,7 @@ class GachaBatchEngine:
                 if found:
                     item = found
             rel = str(item.get("img_rel") or item.get("thumb_rel") or "")
-            local_jpg = ""
-            if rel and self.pose_gallery:
-                try:
-                    local_jpg = str(self.pose_gallery.ensure_jpeg_for_muse(rel))
-                except Exception:  # noqa: BLE001
-                    local_jpg = ""
-            resolved_poses.append({**item, "local_jpg": local_jpg})
+            resolved_poses.append({**item, "ref_rel": rel, "local_jpg": _resolve_cached_jpg(rel)})
 
         variants: list[dict] = []
         for idx in range(count):
@@ -276,9 +323,11 @@ class GachaBatchEngine:
                             "action": "",
                             "action_label": "",
                             "costume_ref_path": c_ref.get("local_jpg", "") if c_ref else "",
+                            "costume_ref_rel": c_ref.get("ref_rel", "") if c_ref else "",
                             "costume_ref_label": c_ref.get("title", "") if c_ref else "",
                             "costume_thumb_url": c_ref.get("thumb_url", "") if c_ref else "",
                             "pose_ref_path": "",
+                            "pose_ref_rel": "",
                             "pose_ref_label": "",
                             "pose_thumb_url": "",
                             "choreography_note": idea,
@@ -334,9 +383,11 @@ class GachaBatchEngine:
                         "action": a_txt,
                         "action_label": a_lbl,
                         "costume_ref_path": c_ref.get("local_jpg", "") if c_ref else "",
+                        "costume_ref_rel": c_ref.get("ref_rel", "") if c_ref else "",
                         "costume_ref_label": c_ref.get("title", "") if c_ref else "",
                         "costume_thumb_url": c_ref.get("thumb_url", "") if c_ref else "",
                         "pose_ref_path": p_ref.get("local_jpg", "") if p_ref else "",
+                        "pose_ref_rel": p_ref.get("ref_rel", "") if p_ref else "",
                         "pose_ref_label": p_ref.get("title", "") if p_ref else "",
                         "pose_thumb_url": p_ref.get("thumb_url", "") if p_ref else "",
                         "choreography_note": idea,
@@ -355,11 +406,22 @@ class GachaBatchEngine:
         douyin_url: str,
         variant: dict,
         engine_mode: str = "cli",
+        cli_provider: str = "agy",
         dry_run: bool = False,
         manual_prompt: str = "",
+        include_package_node: bool = True,
     ) -> tuple[list[dict], list[dict]]:
-        """自动组装零拖拽幕后 DAG（含强制本地模型 QA，停在封装前供用户抽卡选定）。"""
+        """组装完整可执行工作流 DAG（含人模锁、策略、CLI 写词、Muse 生成、本地模型 6 关 QA 与 iPhone 18 Pro 封装入库）。"""
         has_source = bool(candidate_id or douyin_url)
+        face_only = bool(variant.get("face_only", mode != "similar_type"))
+        tpls = get_default_prompt_templates()
+        if mode == "similar_type":
+            sys_tpl = tpls.get("similar_type", "")
+        elif face_only:
+            sys_tpl = tpls.get("exact_replica_face_only", tpls.get("exact_replica", ""))
+        else:
+            sys_tpl = tpls.get("exact_replica", "")
+
         nodes: list[dict] = []
         edges: list[dict] = []
 
@@ -404,9 +466,9 @@ class GachaBatchEngine:
                 "type": "style_transform",
                 "position": {"x": 60, "y": 520},
                 "data": {
-                    "label": "复刻与创作策略",
+                    "label": "同类二创造型策略" if mode == "similar_type" else ("爆款复刻（纯净换脸）" if face_only else "爆款复刻（换装防查重）"),
                     "generation_mode": mode,
-                    "face_only": bool(variant.get("face_only", mode != "similar_type")),
+                    "face_only": face_only,
                     "outfit": variant.get("outfit") or "",
                     "outfit_label": variant.get("outfit_label") or "",
                     "background": variant.get("background") or "",
@@ -416,9 +478,12 @@ class GachaBatchEngine:
                     "action": variant.get("action") or "",
                     "action_label": variant.get("action_label") or "",
                     "costume_ref_path": variant.get("costume_ref_path") or "",
+                    "costume_ref_rel": variant.get("costume_ref_rel") or "",
                     "costume_ref_label": variant.get("costume_ref_label") or "",
                     "pose_ref_path": variant.get("pose_ref_path") or "",
+                    "pose_ref_rel": variant.get("pose_ref_rel") or "",
                     "pose_ref_label": variant.get("pose_ref_label") or "",
+                    "motion_ids": list(variant.get("motion_ids") or []),
                     "choreography_note": variant.get("choreography_note") or "",
                     "duration": int(variant.get("duration") or 10),
                     "aspect_ratio": variant.get("aspect_ratio") or "9:16",
@@ -432,31 +497,41 @@ class GachaBatchEngine:
                 "type": "cli_prompt",
                 "position": {"x": 420, "y": 280},
                 "data": {
-                    "label": "本地 CLI 写词与预检",
+                    "label": "本地 CLI 拆解与写词" if mode == "similar_type" else "本地 CLI 写词与预检",
                     "generation_mode": mode,
                     "engine": "manual" if manual_prompt else (engine_mode or "cli"),
-                    "cli_provider": "agy",
+                    "cli_provider": cli_provider or "agy",
+                    "cli_bin": "",
+                    "model": "",
+                    "custom_args_template": "",
+                    "system_prompt_template": sys_tpl,
                     "manual_prompt": manual_prompt,
                     "enforce_preflight": True,
                 },
             }
         )
 
+        v_model = str(variant.get("video_model") or "muse-video-2.0")
+        v_res = str(variant.get("video_resolution") or "720p")
         nodes.append(
             {
                 "id": "n_muse",
                 "type": "muse_generate",
                 "position": {"x": 780, "y": 280},
                 "data": {
-                    "label": "Omni Flash 1.2 生成" if variant.get("video_model") == OMNI else "Muse Video 2.0 生成",
-                    "video_model": variant.get("video_model", "muse-video-2.0"),
-                    "video_resolution": variant.get("video_resolution", "720p"),
+                    "label": (
+                        "Google Flow · Omni Flash 1.2 生成"
+                        if v_model == OMNI
+                        else ("Muse 图生视频原创直出" if mode == "similar_type" else "Muse Video 2.0 复刻生成")
+                    ),
                     "generation_mode": mode,
+                    "video_model": v_model,
+                    "video_resolution": v_res,
                     "duration": int(variant.get("duration") or 10),
                     "aspect_ratio": variant.get("aspect_ratio") or "9:16",
                     "poll_interval": 8,
                     "max_wait": 700,
-                    "auto_cloud_recover": variant.get("video_model") != OMNI,
+                    "auto_cloud_recover": v_model != OMNI,
                     "dry_run": bool(dry_run),
                 },
             }
@@ -468,8 +543,11 @@ class GachaBatchEngine:
                 "type": "local_model_qa",
                 "position": {"x": 1140, "y": 280},
                 "data": {
-                    "label": "本地模型强制验收 QA",
-                    "cli_provider": "agy",
+                    "label": "本地模型强制 6 关 QA",
+                    "cli_provider": cli_provider or "agy",
+                    "cli_bin": "",
+                    "model": "",
+                    "custom_args_template": "",
                     "fps": 2.0,
                     "auto_retry_on_fail": 0,
                     "record_pitfall_on_fail": True,
@@ -477,6 +555,29 @@ class GachaBatchEngine:
                 },
             }
         )
+
+        if include_package_node:
+            nodes.append(
+                {
+                    "id": "n_pkg",
+                    "type": "metadata_package",
+                    "position": {"x": 1500, "y": 280},
+                    "data": {
+                        "label": "iPhone 18 Pro 封装入库",
+                        "camera_preset_id": "cam_iphone18pro_indoor",
+                        "ios_version": "iOS 20.2",
+                        "aperture": "f/1.78",
+                        "shutter": "1/60 s",
+                        "iso": 125,
+                        "focal_length": "6.765 mm",
+                        "focal_35mm": "24 mm",
+                        "exposure_bias": "0.0 EV",
+                        "white_balance": "Auto",
+                        "strip_c2pa": True,
+                        "output_prefix": "similar" if mode == "similar_type" else "replica",
+                    },
+                }
+            )
 
         # 连线
         if has_source:
@@ -496,14 +597,14 @@ class GachaBatchEngine:
                 {"id": "e_prompt_qa", "source": "n_prompt", "sourceHandle": "prompt", "target": "n_qa", "targetHandle": "prompt"},
             ]
         )
+        if include_package_node:
+            edges.append({"id": "e_qa_pkg", "source": "n_qa", "sourceHandle": "qa_report", "target": "n_pkg", "targetHandle": "qa_report"})
         return nodes, edges
 
-    def start_batch(self, body: dict) -> dict:
-        """创建并启动一个全流程自动抽卡批次。"""
+    def create_workflow_from_spec(self, body: dict) -> dict:
+        """先根据需求创建并持久化一个完整的一等工作流（WorkflowPreset），供画布编辑与一键抽卡跑通复用。"""
         mode = "similar_type" if str(body.get("mode") or body.get("generation_mode") or "") == "similar_type" else "exact_replica"
         face_only = bool(body.get("face_only", True)) if mode != "similar_type" else False
-        count = max(1, min(4, int(body.get("count") or 2)))
-
         chars = self.list_characters()
         cid = str(body.get("character_id") or "default_base_face").strip()
         char = next((c for c in chars if c["id"] == cid), None) or (chars[0] if chars else None)
@@ -513,38 +614,49 @@ class GachaBatchEngine:
         candidate_id = str(body.get("candidate_id") or "").strip()
         douyin_url = str(body.get("douyin_url") or "").strip()
         idea = str(body.get("idea") or "").strip()
-
-        if mode == "exact_replica" and not candidate_id and not douyin_url:
-            raise ValueError("爆款复刻模式需要提供参考视频：请选择爆款库视频、粘贴抖音分享链接或上传本地 MP4。")
         if mode == "similar_type" and not candidate_id and not douyin_url and not idea:
             idea = "清纯甜美风格的高转化抖音手势舞，开头两秒自然甜笑加眨眼钩子留人，节奏轻快有活力"
 
-        # 读取候选视频标题与默认时长
         st = self.load_state()
         cand = next((c for c in st.get("candidates", []) if c.get("id") == candidate_id), None) if candidate_id else None
         source_title = (
             (cand.get("title") or cand.get("url") or "爆款参考视频")
             if cand
-            else (douyin_url[:48] if douyin_url else (idea[:32] or "同类爆款原创"))
+            else (douyin_url[:36] if douyin_url else (idea.splitlines()[0][:24] if idea else "同类爆款原创"))
         )
+        video_model = str(body.get("video_model") or "muse-video-2.0").strip() or "muse-video-2.0"
+        video_resolution = str(body.get("video_resolution") or "720p").strip() or "720p"
         default_dur = round(float(cand.get("duration") or 10)) if cand else 10
-        duration = max(4, min(30, int(body.get("duration") or default_dur)))
+        raw_dur = int(body.get("duration") or default_dur)
+        duration = max(3, min(15, raw_dur)) if video_model == OMNI else max(4, min(30, raw_dur))
         aspect_ratio = str(body.get("aspect_ratio") or "9:16")
+        if video_model == OMNI and aspect_ratio not in ("9:16", "16:9"):
+            aspect_ratio = "9:16"
+        v_opts = video_options({"video_model": video_model, "video_resolution": video_resolution}, duration, aspect_ratio)
         natural_vivacity = bool(body.get("natural_vivacity", True))
         vivacity_level = str(body.get("vivacity_level") or "natural")
         dry_run = bool(body.get("dry_run", False))
         prompt_engine = str(body.get("prompt_engine") or "cli").strip().lower()
+        cli_provider = str(body.get("cli_provider") or "").strip().lower()
+        if not cli_provider and self.load_settings:
+            try:
+                cli_provider = detect_cli_kind(str(self.load_settings().get("gemini_cli_bin") or "agy"))
+            except Exception:  # noqa: BLE001
+                cli_provider = "agy"
+        cli_provider = cli_provider or "agy"
         overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
         costume_refs = body.get("costume_refs") if isinstance(body.get("costume_refs"), list) else []
         pose_refs = body.get("pose_refs") if isinstance(body.get("pose_refs"), list) else []
+        motion_ids = [str(x).strip() for x in (body.get("motion_ids") or []) if str(x).strip()]
+        if not motion_ids and mode == "similar_type" and self.expression_motions:
+            motion_ids = [m["id"] for m in self.expression_motions.recommend_for_text(idea, limit=3)]
         if costume_refs and mode != "similar_type":
-            # 如果用户在复刻模式显式指定了服装参考图，自动放开 face_only 以便换上所选服装
             face_only = False
 
-        variants = self._build_card_variants(
+        base_variant = self._build_card_variants(
             mode=mode,
             face_only=face_only,
-            count=count,
+            count=1,
             char=char,
             idea=idea,
             duration=duration,
@@ -554,23 +666,277 @@ class GachaBatchEngine:
             natural_vivacity=natural_vivacity,
             costume_refs=costume_refs,
             pose_refs=pose_refs,
+        )[0]
+        base_variant["motion_ids"] = motion_ids
+        base_variant["video_model"] = v_opts["video_model"]
+        base_variant["video_resolution"] = v_opts["video_resolution"]
+
+        nodes, edges = self._build_card_graph(
+            mode=mode,
+            character=char,
+            candidate_id=candidate_id,
+            douyin_url=douyin_url,
+            variant=base_variant,
+            engine_mode=prompt_engine,
+            cli_provider=cli_provider,
+            dry_run=dry_run,
+            include_package_node=True,
         )
 
-        options = video_options(body, duration, aspect_ratio)
+        mode_tag = "同类二创" if mode == "similar_type" else ("爆款复刻·仅换脸" if face_only else "爆款复刻·换装")
+        short_subject = re.sub(r"\s+", " ", source_title).strip()[:18] or mode_tag
+        wf_name = str(body.get("workflow_name") or "").strip() or f"AI建流 · {mode_tag} · {short_subject}"
+        wf_desc = str(body.get("workflow_description") or "").strip() or (
+            f"由 AI 自动编排并持久化：人模={char['name']}，模式={mode_tag}，时长={duration}s，含强制本地模型 6 关 QA 与 iPhone 18 Pro 封装。"
+        )
+        raw_tags = body.get("tags") if isinstance(body.get("tags"), list) else ["AI建流", mode_tag]
+        wf = self.presets.create_workflow(
+            {
+                "name": wf_name,
+                "description": wf_desc,
+                "tags": raw_tags,
+                "nodes": nodes,
+                "edges": edges,
+                "viewport": {"x": 0, "y": 0, "zoom": 0.78},
+            }
+        )
+        return wf
+
+    def start_batch_from_workflow(
+        self,
+        workflow_id: str,
+        *,
+        nodes: list[dict] | None = None,
+        edges: list[dict] | None = None,
+        workflow_name: str = "",
+        count: int = 2,
+        costume_refs: list[dict] | None = None,
+        pose_refs: list[dict] | None = None,
+        motion_ids: list[str] | None = None,
+        cli_provider: str = "",
+        dry_run: bool | None = None,
+        prompt_engine: str = "",
+        idea_override: str = "",
+        video_model: str = "",
+        video_resolution: str = "",
+    ) -> dict:
+        """严格基于一个已创建/保存的工作流（WorkflowPreset）一键跑通多卡抽卡，完整保留其节点、连线、模板与封装配置。"""
+        saved_wf = self.presets.get_workflow(workflow_id) if workflow_id else None
+        if workflow_id and not saved_wf and not nodes:
+            raise ValueError(f"工作流不存在：{workflow_id}")
+
+        wf_nodes = copy.deepcopy(nodes if isinstance(nodes, list) and nodes else (saved_wf or {}).get("nodes") or [])
+        wf_edges = copy.deepcopy(edges if isinstance(edges, list) and edges else (saved_wf or {}).get("edges") or [])
+        if not wf_nodes:
+            raise ValueError("当前工作流没有任何节点，无法启动抽卡。")
+        if not _find_node(wf_nodes, "muse_generate") and not _find_node(wf_nodes, "local_model_qa"):
+            raise ValueError("该工作流缺少 Muse 生成节点或本地模型 QA 节点，无法一键抽卡跑通。")
+
+        resolved_wf_id = (saved_wf or {}).get("id") or workflow_id or ""
+        resolved_wf_name = str(workflow_name or (saved_wf or {}).get("name") or "未命名工作流").strip()
+        wf_node_labels = _summarize_workflow_nodes(wf_nodes)
+        count = max(1, min(4, int(count or 2)))
+
+        # 从真实工作流节点提取基础配置（完全忠于工作流画布参数）
+        n_src = _find_node(wf_nodes, "viral_source")
+        n_face = _find_node(wf_nodes, "character_model")
+        n_style = _find_node(wf_nodes, "style_transform")
+        n_prompt = _find_node(wf_nodes, "cli_prompt")
+        n_muse = _find_node(wf_nodes, "muse_generate")
+        n_pkg = _find_node(wf_nodes, "metadata_package")
+
+        src_d = (n_src or {}).get("data") or {}
+        face_d = (n_face or {}).get("data") or {}
+        style_d = (n_style or {}).get("data") or {}
+        prompt_d = (n_prompt or {}).get("data") or {}
+        muse_d = (n_muse or {}).get("data") or {}
+        pkg_d = (n_pkg or {}).get("data") or {}
+
+        mode_raw = str(style_d.get("generation_mode") or prompt_d.get("generation_mode") or muse_d.get("generation_mode") or "exact_replica")
+        mode = "similar_type" if mode_raw == "similar_type" else "exact_replica"
+        face_only = bool(style_d.get("face_only", mode != "similar_type")) if mode != "similar_type" else False
+
+        chars = self.list_characters()
+        cid = str(face_d.get("character_id") or "default_base_face").strip()
+        char = next((c for c in chars if c["id"] == cid), None) or (chars[0] if chars else None)
+        if not char:
+            raise ValueError("未找到可用的基础人模，请先上传人模图片。")
+
+        candidate_id = str(src_d.get("candidate_id") or "").strip()
+        douyin_url = str(src_d.get("douyin_url") or "").strip()
+        idea = str(idea_override or style_d.get("choreography_note") or "").strip()
+
+        if mode == "exact_replica" and not candidate_id and not douyin_url:
+            raise ValueError("该爆款复刻工作流尚未绑定参考视频，请先在爆款视频源节点选择视频或提供抖音链接。")
+
+        st = self.load_state()
+        cand = next((c for c in st.get("candidates", []) if c.get("id") == candidate_id), None) if candidate_id else None
+        source_title = (
+            (cand.get("title") or cand.get("url") or "爆款参考视频")
+            if cand
+            else (douyin_url[:48] if douyin_url else (idea.splitlines()[0][:32] if idea else resolved_wf_name))
+        )
+        resolved_model = str(video_model or muse_d.get("video_model") or "muse-video-2.0").strip() or "muse-video-2.0"
+        resolved_res = str(video_resolution or muse_d.get("video_resolution") or "720p").strip() or "720p"
+        default_dur = round(float(cand.get("duration") or 10)) if cand else 10
+        raw_dur = int(style_d.get("duration") or muse_d.get("duration") or default_dur)
+        duration = max(3, min(15, raw_dur)) if resolved_model == OMNI else max(4, min(30, raw_dur))
+        aspect_ratio = str(style_d.get("aspect_ratio") or muse_d.get("aspect_ratio") or "9:16")
+        if resolved_model == OMNI and aspect_ratio not in ("9:16", "16:9"):
+            aspect_ratio = "9:16"
+        v_opts = video_options({"video_model": resolved_model, "video_resolution": resolved_res}, duration, aspect_ratio)
+        resolved_model = v_opts["video_model"]
+        resolved_res = v_opts["video_resolution"]
+        natural_vivacity = bool(face_d.get("natural_vivacity", True))
+        vivacity_level = str(face_d.get("vivacity_level") or "natural")
+        effective_dry_run = bool(muse_d.get("dry_run", False)) if dry_run is None else bool(dry_run)
+
+        c_refs = list(costume_refs or [])
+        p_refs = list(pose_refs or [])
+        if c_refs and mode != "similar_type":
+            face_only = False
+
+        # 若工作流本身已经在 style_transform 写了自定义服装/背景/妆容/表情/动作，让抽卡变体继承并以此为卡 #1 基准
+        wf_overrides = {
+            "outfit": str(style_d.get("outfit") or "").strip(),
+            "outfit_label": str(style_d.get("outfit_label") or "").strip(),
+            "background": str(style_d.get("background") or "").strip(),
+            "makeup": str(style_d.get("makeup") or "").strip(),
+            "expression": str(style_d.get("expression") or "").strip(),
+            "expression_label": str(style_d.get("expression_label") or "").strip(),
+            "action": str(style_d.get("action") or "").strip(),
+            "action_label": str(style_d.get("action_label") or "").strip(),
+        }
+
+        variants = self._build_card_variants(
+            mode=mode,
+            face_only=face_only,
+            count=count,
+            char=char,
+            idea=idea,
+            duration=duration,
+            aspect_ratio=aspect_ratio,
+            overrides=wf_overrides,
+            vivacity_level=vivacity_level,
+            natural_vivacity=natural_vivacity,
+            costume_refs=c_refs,
+            pose_refs=p_refs,
+        )
+
+        # 若工作流自带 costume_ref_path / costume_ref_rel / pose_ref_path / pose_ref_rel，确保保留在变体中
+        if style_d.get("costume_ref_path") or style_d.get("costume_ref_rel"):
+            for v in variants:
+                if not v.get("costume_ref_path") and not v.get("costume_ref_rel"):
+                    v["costume_ref_path"] = str(style_d.get("costume_ref_path") or "")
+                    v["costume_ref_rel"] = str(style_d.get("costume_ref_rel") or "")
+                    v["costume_ref_label"] = str(style_d.get("costume_ref_label") or "")
+        if style_d.get("pose_ref_path") or style_d.get("pose_ref_rel"):
+            for v in variants:
+                if not v.get("pose_ref_path") and not v.get("pose_ref_rel"):
+                    v["pose_ref_path"] = str(style_d.get("pose_ref_path") or "")
+                    v["pose_ref_rel"] = str(style_d.get("pose_ref_rel") or "")
+                    v["pose_ref_label"] = str(style_d.get("pose_ref_label") or "")
+
+        effective_motion_ids = [
+            str(x).strip()
+            for x in (motion_ids if motion_ids is not None and len(motion_ids) > 0 else (style_d.get("motion_ids") or []))
+            if str(x).strip()
+        ]
+        motion_names = (
+            [m["name"] for m in self.expression_motions.get_items_by_ids(effective_motion_ids)]
+            if (effective_motion_ids and self.expression_motions)
+            else []
+        )
+        for v in variants:
+            v["motion_ids"] = list(effective_motion_ids)
+            if motion_names:
+                v["motion_labels"] = motion_names
+                v["summary_tags"] = list(dict.fromkeys([*(v.get("summary_tags") or []), f"表情连招({len(motion_names)}段)"]))[:5]
+
+        camera_opts = {
+            "ios_version": str(pkg_d.get("ios_version") or "iOS 20.2"),
+            "aperture": str(pkg_d.get("aperture") or "f/1.78"),
+            "shutter": str(pkg_d.get("shutter") or "1/60 s"),
+            "iso": int(pkg_d.get("iso") or 125),
+            "focal_length": str(pkg_d.get("focal_length") or "6.765 mm"),
+            "focal_35mm": str(pkg_d.get("focal_35mm") or "24 mm"),
+            "exposure_bias": str(pkg_d.get("exposure_bias") or "0.0 EV"),
+            "white_balance": str(pkg_d.get("white_balance") or "Auto"),
+            "strip_c2pa": bool(pkg_d.get("strip_c2pa", True)),
+        }
+
         batch_id = f"gacha_{uuid.uuid4().hex[:8]}"
         now = _now_iso()
         cards = []
         for idx, var in enumerate(variants, start=1):
-            var.update(options)
-            nodes, edges = self._build_card_graph(
-                mode=mode,
-                character=char,
-                candidate_id=candidate_id,
-                douyin_url=douyin_url,
-                variant=var,
-                engine_mode=prompt_engine,
-                dry_run=dry_run,
-            )
+            card_nodes = copy.deepcopy(wf_nodes)
+            card_edges = copy.deepcopy(wf_edges)
+
+            # 仅覆写每张抽卡的差异化参数，100% 保留工作流原有自定义节点、系统提示词模板、CLI 模型与 QA 设置
+            cf = _find_node(card_nodes, "character_model")
+            if cf is not None:
+                cfd = cf.setdefault("data", {})
+                cfd["character_id"] = char["id"]
+                cfd["use_expression_pack"] = bool(char.get("expression_tiles"))
+                cfd["natural_vivacity"] = bool(var.get("natural_vivacity", True))
+                cfd["vivacity_level"] = var.get("vivacity_level") or vivacity_level
+                if idx > 1 or not cfd.get("selected_tile_ids"):
+                    cfd["expression_pick_mode"] = var.get("expression_pick_mode") or "auto"
+                    cfd["selected_tile_ids"] = var.get("selected_tile_ids") or []
+
+            cs = _find_node(card_nodes, "style_transform")
+            if cs is not None:
+                csd = cs.setdefault("data", {})
+                csd["generation_mode"] = mode
+                csd["face_only"] = bool(var.get("face_only", face_only))
+                csd["outfit"] = var.get("outfit") or ""
+                csd["outfit_label"] = var.get("outfit_label") or ""
+                csd["background"] = var.get("background") or ""
+                csd["makeup"] = var.get("makeup") or ""
+                csd["expression"] = var.get("expression") or ""
+                csd["expression_label"] = var.get("expression_label") or ""
+                csd["action"] = var.get("action") or ""
+                csd["action_label"] = var.get("action_label") or ""
+                csd["costume_ref_path"] = var.get("costume_ref_path") or ""
+                csd["costume_ref_rel"] = var.get("costume_ref_rel") or ""
+                csd["costume_ref_label"] = var.get("costume_ref_label") or ""
+                csd["pose_ref_path"] = var.get("pose_ref_path") or ""
+                csd["pose_ref_rel"] = var.get("pose_ref_rel") or ""
+                csd["pose_ref_label"] = var.get("pose_ref_label") or ""
+                csd["motion_ids"] = list(var.get("motion_ids") or [])
+                csd["choreography_note"] = var.get("choreography_note") or idea
+                csd["duration"] = int(var.get("duration") or duration)
+                csd["aspect_ratio"] = var.get("aspect_ratio") or aspect_ratio
+
+            cp = _find_node(card_nodes, "cli_prompt")
+            if cp is not None:
+                cpd = cp.setdefault("data", {})
+                cpd["generation_mode"] = mode
+                if prompt_engine:
+                    cpd["engine"] = prompt_engine
+                if cli_provider:
+                    cpd["cli_provider"] = cli_provider
+
+            cqa = _find_node(card_nodes, "local_model_qa")
+            if cqa is not None and cli_provider:
+                cqa.setdefault("data", {})["cli_provider"] = cli_provider
+
+            cm = _find_node(card_nodes, "muse_generate")
+            if cm is not None:
+                cmd = cm.setdefault("data", {})
+                cmd["generation_mode"] = mode
+                cmd["video_model"] = resolved_model
+                cmd["video_resolution"] = resolved_res
+                cmd["label"] = (
+                    "Google Flow · Omni Flash 1.2 生成"
+                    if resolved_model == OMNI
+                    else ("Muse 图生视频原创直出" if mode == "similar_type" else "Muse Video 2.0 复刻生成")
+                )
+                cmd["auto_cloud_recover"] = resolved_model != OMNI
+                cmd["duration"] = int(var.get("duration") or duration)
+                cmd["aspect_ratio"] = var.get("aspect_ratio") or aspect_ratio
+                cmd["dry_run"] = effective_dry_run
+
             cards.append(
                 {
                     "id": f"card_{idx}",
@@ -578,11 +944,11 @@ class GachaBatchEngine:
                     "title": var["title"],
                     "summary_tags": var["summary_tags"],
                     "variant": var,
-                    "nodes": nodes,
-                    "edges": edges,
+                    "nodes": card_nodes,
+                    "edges": card_edges,
                     "run_id": "",
                     "status": "queued",
-                    "stage_label": "排队等待自动执行",
+                    "stage_label": "排队等待按工作流自动执行",
                     "prompt": "",
                     "type_breakdown_zh": "",
                     "choreography_zh": "",
@@ -604,7 +970,10 @@ class GachaBatchEngine:
 
         batch = {
             "id": batch_id,
-            **options,
+            "workflow_id": resolved_wf_id,
+            "workflow_name": resolved_wf_name,
+            "workflow_node_labels": wf_node_labels,
+            "camera_opts": camera_opts,
             "mode": mode,
             "face_only": face_only,
             "character_id": char["id"],
@@ -617,7 +986,9 @@ class GachaBatchEngine:
             "count": count,
             "duration": duration,
             "aspect_ratio": aspect_ratio,
-            "dry_run": dry_run,
+            "video_model": resolved_model,
+            "video_resolution": resolved_res,
+            "dry_run": effective_dry_run,
             "status": "running",
             "error": "",
             "cards": cards,
@@ -639,6 +1010,52 @@ class GachaBatchEngine:
         ).start()
         return batch
 
+    def start_batch(self, body: dict) -> dict:
+        """统一入口：一切抽卡均基于真实工作流创建并跑通（已有 workflow_id 直接跑；否则先自动创建工作流再一键跑通）。"""
+        wf_id = str(body.get("workflow_id") or "").strip()
+        count = max(1, min(4, int(body.get("count") or 2)))
+        costume_refs = body.get("costume_refs") if isinstance(body.get("costume_refs"), list) else []
+        pose_refs = body.get("pose_refs") if isinstance(body.get("pose_refs"), list) else []
+        motion_ids = [str(x).strip() for x in (body.get("motion_ids") or []) if str(x).strip()]
+        dry_run = body.get("dry_run")
+        prompt_engine = str(body.get("prompt_engine") or "").strip().lower()
+        cli_provider = str(body.get("cli_provider") or "").strip().lower()
+        video_model = str(body.get("video_model") or "").strip()
+        video_resolution = str(body.get("video_resolution") or "").strip()
+
+        if wf_id:
+            return self.start_batch_from_workflow(
+                wf_id,
+                nodes=body.get("nodes") if isinstance(body.get("nodes"), list) else None,
+                edges=body.get("edges") if isinstance(body.get("edges"), list) else None,
+                workflow_name=str(body.get("workflow_name") or ""),
+                count=count,
+                costume_refs=costume_refs,
+                pose_refs=pose_refs,
+                motion_ids=motion_ids or None,
+                cli_provider=cli_provider,
+                dry_run=bool(dry_run) if dry_run is not None else None,
+                prompt_engine=prompt_engine,
+                idea_override=str(body.get("idea") or "").strip(),
+                video_model=video_model,
+                video_resolution=video_resolution,
+            )
+
+        # 未指定工作流时，严格先创建并持久化真实工作流，再基于该工作流启动抽卡！
+        wf = self.create_workflow_from_spec(body)
+        return self.start_batch_from_workflow(
+            wf["id"],
+            count=count,
+            costume_refs=costume_refs,
+            pose_refs=pose_refs,
+            motion_ids=motion_ids or None,
+            cli_provider=cli_provider,
+            dry_run=bool(dry_run) if dry_run is not None else False,
+            prompt_engine=prompt_engine,
+            video_model=video_model,
+            video_resolution=video_resolution,
+        )
+
     def _execute_single_card(self, batch_id: str, card_id: str, *, manual_prompt: str = "") -> None:
         batch = self.get_batch(batch_id)
         if not batch:
@@ -649,18 +1066,43 @@ class GachaBatchEngine:
 
         nodes = json.loads(json.dumps(card["nodes"]))
         edges = json.loads(json.dumps(card["edges"]))
+        dry_run = bool(batch.get("dry_run"))
         if manual_prompt:
             for n in nodes:
                 if n.get("type") == "cli_prompt":
                     n["data"]["engine"] = "manual"
                     n["data"]["manual_prompt"] = manual_prompt
 
-        dry_run = bool(batch.get("dry_run"))
-        target_nid = "n_muse" if dry_run else "n_qa"
+        # 在后台抽卡线程内按需拉取并转码图库服装/姿势参考图为本地 JPEG（避免阻塞建流/启动接口）
+        if not dry_run and self.pose_gallery:
+            st_node = _find_node(nodes, "style_transform")
+            if st_node is not None:
+                std = st_node.setdefault("data", {})
+                if not std.get("costume_ref_path") and std.get("costume_ref_rel"):
+                    try:
+                        std["costume_ref_path"] = str(self.pose_gallery.ensure_jpeg_for_muse(str(std["costume_ref_rel"])))
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not std.get("pose_ref_path") and std.get("pose_ref_rel"):
+                    try:
+                        std["pose_ref_path"] = str(self.pose_gallery.ensure_jpeg_for_muse(str(std["pose_ref_rel"])))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        src_node = _find_node(nodes, "viral_source")
+        prompt_node = _find_node(nodes, "cli_prompt")
+        muse_node = _find_node(nodes, "muse_generate")
+        qa_node = _find_node(nodes, "local_model_qa")
+        src_id = src_node["id"] if src_node else ""
+        prompt_id = prompt_node["id"] if prompt_node else ""
+        muse_id = muse_node["id"] if muse_node else ""
+        qa_id = qa_node["id"] if qa_node else ""
+
+        target_nid = (muse_id or prompt_id) if dry_run else (qa_id or muse_id)
         engine = self.get_workflow_engine()
         run = engine.start_run(
-            workflow_id=batch_id,
-            workflow_name=f"[自动抽卡] {card['title']}",
+            workflow_id=batch.get("workflow_id") or batch_id,
+            workflow_name=f"[{batch.get('workflow_name') or '工作流抽卡'}] {card['title']}",
             nodes=nodes,
             edges=edges,
             target_node_id=target_nid,
@@ -673,14 +1115,14 @@ class GachaBatchEngine:
             lambda c: c.update(
                 {
                     "run_id": run_id,
-                    "status": "downloading" if any(n["id"] == "n_source" for n in nodes) else "writing_prompt",
-                    "stage_label": "自动解析素材并启动流水线...",
+                    "status": "downloading" if src_id else "writing_prompt",
+                    "stage_label": "按工作流解析素材并启动流水线...",
                     "error": "",
                 }
             ),
         )
 
-        # 轮询 WorkflowEngine 运行状态并同步到抽卡卡片
+        # 轮询 WorkflowEngine 运行状态并同步到抽卡卡片（按节点类型动态定位，兼容任意自定义画布工作流）
         ev = self._cancel_flags.get(batch_id)
         while True:
             if ev and ev.is_set():
@@ -695,10 +1137,10 @@ class GachaBatchEngine:
             if not cur_run:
                 break
             ns = cur_run.get("node_states") or {}
-            src_st = (ns.get("n_source") or {}).get("status")
-            pr_st = (ns.get("n_prompt") or {}).get("status")
-            mu_st = (ns.get("n_muse") or {}).get("status")
-            qa_st = (ns.get("n_qa") or {}).get("status")
+            src_st = (ns.get(src_id) or {}).get("status") if src_id else None
+            pr_st = (ns.get(prompt_id) or {}).get("status") if prompt_id else None
+            mu_st = (ns.get(muse_id) or {}).get("status") if muse_id else None
+            qa_st = (ns.get(qa_id) or {}).get("status") if qa_id else None
 
             stage_status = "writing_prompt"
             stage_label = "本地 CLI 分析写词与预检中..."
@@ -710,18 +1152,18 @@ class GachaBatchEngine:
                 stage_label = "本地 CLI 视觉写词与避坑预检中..."
             elif mu_st == "running":
                 stage_status = "generating_video"
-                stage_label = "正在生成视频，请留意对应平台的提示..."
+                stage_label = "Muse Video 2.0 正在生成视频..."
             elif qa_st in ("running", "retrying"):
                 stage_status = "qa_reviewing"
                 stage_label = "本地模型强制逐帧 QA-1..QA-6 验收中..."
 
-            pr_out = (ns.get("n_prompt") or {}).get("output") or {}
-            mu_out = (ns.get("n_muse") or {}).get("output") or {}
-            qa_out = (ns.get("n_qa") or {}).get("output") or cur_run.get("qa_report") or {}
+            pr_out = (ns.get(prompt_id) or {}).get("output") or {} if prompt_id else {}
+            mu_out = (ns.get(muse_id) or {}).get("output") or {} if muse_id else {}
+            qa_out = ((ns.get(qa_id) or {}).get("output") if qa_id else None) or cur_run.get("qa_report") or {}
             recent_logs = [f"[{l.get('time', '')[11:19]}] {l.get('text', '')}" for l in (cur_run.get("logs") or [])[-24:]]
 
             # 如果第一张卡解析出了新的 candidate_id，回写到批次与后续卡片复用（避免重复下载抖音链接）
-            src_out = (ns.get("n_source") or {}).get("output") or {}
+            src_out = (ns.get(src_id) or {}).get("output") or {} if src_id else {}
             if src_out.get("candidate_id"):
                 resolved_cid = str(src_out["candidate_id"])
                 resolved_title = str(src_out.get("title") or "")
@@ -905,31 +1347,78 @@ class GachaBatchEngine:
         if ver.get("qa_sheet_sha256") and compute_file_sha256(qa_sheet_path) != ver["qa_sheet_sha256"]:
             raise PermissionError("安全策略拦截：验收拼图 SHA-256 指纹与本地模型验收记录不一致！")
 
-        cam = camera_opts or {}
+        cam = {**(batch.get("camera_opts") or {}), **(camera_opts or {})}
         prefix = "similar" if batch.get("mode") == "similar_type" else "replica"
         ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        final_out = self.outputs_dir / f"{prefix}_{batch_id}_{card_id}_{ts_tag}_iphone18pro.mp4"
-        tags = inject_iphone18pro_metadata(
-            raw_path,
-            final_out,
-            ios_version=str(cam.get("ios_version") or "iOS 20.2"),
-            aperture=str(cam.get("aperture") or "f/1.78"),
-            shutter=str(cam.get("shutter") or "1/60 s"),
-            iso=int(cam.get("iso") or 125),
-            focal_length=str(cam.get("focal_length") or "6.765 mm"),
-            focal_35mm=str(cam.get("focal_35mm") or "24 mm"),
-            exposure_bias=str(cam.get("exposure_bias") or "0.0 EV"),
-            white_balance=str(cam.get("white_balance") or "Auto"),
-        )
+        use_iphone_plugin = (not self.plugins) or self.plugins.is_enabled("iphone_metadata_packager")
+        if use_iphone_plugin:
+            final_out = self.outputs_dir / f"{prefix}_{batch_id}_{card_id}_{ts_tag}_iphone18pro.mp4"
+            if self.plugins:
+                tags = self.plugins.invoke(
+                    "iphone_metadata_packager",
+                    {
+                        "in_path": str(raw_path),
+                        "out_path": str(final_out),
+                        "ios_version": str(cam.get("ios_version") or "iOS 20.2"),
+                        "aperture": str(cam.get("aperture") or "f/1.78"),
+                        "shutter": str(cam.get("shutter") or "1/60 s"),
+                        "iso": int(cam.get("iso") or 125),
+                        "focal_length": str(cam.get("focal_length") or "6.765 mm"),
+                        "focal_35mm": str(cam.get("focal_35mm") or "24 mm"),
+                        "exposure_bias": str(cam.get("exposure_bias") or "0.0 EV"),
+                        "white_balance": str(cam.get("white_balance") or "Auto"),
+                    },
+                )["tags"]
+            else:
+                tags = inject_iphone18pro_metadata(
+                    raw_path,
+                    final_out,
+                    ios_version=str(cam.get("ios_version") or "iOS 20.2"),
+                    aperture=str(cam.get("aperture") or "f/1.78"),
+                    shutter=str(cam.get("shutter") or "1/60 s"),
+                    iso=int(cam.get("iso") or 125),
+                    focal_length=str(cam.get("focal_length") or "6.765 mm"),
+                    focal_35mm=str(cam.get("focal_35mm") or "24 mm"),
+                    exposure_bias=str(cam.get("exposure_bias") or "0.0 EV"),
+                    white_balance=str(cam.get("white_balance") or "Auto"),
+                )
+        else:
+            final_out = self.outputs_dir / f"{prefix}_{batch_id}_{card_id}_{ts_tag}_clean.mp4"
+            self.outputs_dir.mkdir(parents=True, exist_ok=True)
+            final_out.write_bytes(raw_path.read_bytes())
+            tags = {"mode": "clean_passthrough", "note": "iPhone 元数据插件已关闭，保留原始纯净成片"}
+
+        # 最后一步：清除 C2PA / JUMBF / XMP / AIGC 与 SEI 溯源凭证（保留纯净 iPhone 18 Pro 拍摄参数）
+        want_strip_c2pa = bool(cam.get("strip_c2pa", True))
+        use_c2pa_plugin = want_strip_c2pa and ((not self.plugins) or self.plugins.is_enabled("c2pa_metadata_stripper"))
+        c2pa_report: dict | None = None
+        if use_c2pa_plugin:
+            if self.plugins:
+                c2pa_report = self.plugins.invoke(
+                    "c2pa_metadata_stripper",
+                    {
+                        "in_path": str(final_out),
+                        "out_path": str(final_out),
+                        "preserve_clean_apple_tags": use_iphone_plugin,
+                    },
+                )
+            else:
+                c2pa_report = strip_c2pa_from_mp4(
+                    final_out,
+                    final_out,
+                    preserve_clean_apple_tags=use_iphone_plugin,
+                )
+
         qa_model = ver.get("model") or "local-cli"
         outfit_lbl = str((card.get("variant") or {}).get("outfit_label") or card.get("title") or "抽卡精选")
+        c2pa_note = " | C2PA已清除(0残留)" if (c2pa_report and (c2pa_report.get("after") or {}).get("clean")) else ""
         rec = register_asset(
             self.outputs_dir,
             final_out,
             role="output",
             outfit=outfit_lbl,
             source_ref=str(batch.get("source_title") or ""),
-            notes=f"人模:{batch.get('character_name', '-')} | 自动抽卡精选({card['title']}) | 本地模型({qa_model}) 6/6 PASS",
+            notes=f"工作流:{batch.get('workflow_name') or '-'} | 人模:{batch.get('character_name', '-')} | 自动抽卡精选({card['title']}) | 本地模型({qa_model}) 6/6 PASS{c2pa_note}",
         )
         final_url = self.path_to_web_url(str(final_out))
 
@@ -950,6 +1439,7 @@ class GachaBatchEngine:
             "batch": self.get_batch(batch_id),
             "asset": rec,
             "tags": tags,
+            "c2pa_report": c2pa_report,
             "final_video": str(final_out),
             "final_video_url": final_url,
         }

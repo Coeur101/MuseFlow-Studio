@@ -221,6 +221,7 @@ class Muse2APIClient:
         generation_mode: str = "exact_replica",
         video_model: str = MUSE,
         video_resolution: str = "720p",
+        video_optimizer_fn: Callable[[Path, Path], Path] | None = None,
         on_task_created: Callable[[str], None] | None = None,
         poll_interval: int = 8,
         max_wait: int = 700,
@@ -266,7 +267,7 @@ class Muse2APIClient:
                 }
             else:
                 log_fn(f"[预处理] 检查参考视频体积 ({video_path.stat().st_size} 字节)...")
-                opt_vid = optimize_video_for_upload(video_path, Path(tmp))
+                opt_vid = (video_optimizer_fn or optimize_video_for_upload)(video_path, Path(tmp))
                 log_fn(
                     f"[上传就绪] 视频={opt_vid.stat().st_size} 字节, 人模 @Image1={face_path.stat().st_size} 字节{extra_desc}, "
                     f"目标={self.base_url}/v1/videos (video_mode=edit)"

@@ -127,37 +127,196 @@ def build_expression_ref_lock(expression_ref_labels: list[str] | None, *, genera
     joined = " and ".join(refs)
     anti_src = "NEVER inherit @Video1's dancer's face/teeth/expressions, " if generation_mode != "similar_type" else ""
     return (
-        f"Multi-Expression Anatomical Anchor Lock ({joined}): In addition to @Image1 (primary face contour, skull ratio, "
-        f"and baseline features), {joined} are standalone single-portrait close-up expression detail references of the "
-        f"EXACT SAME INDIVIDUAL showing her real dynamic muscle movement, smile arch, upper-teeth alignment, eye-crinkle, "
-        f"and cheek contour. Strictly synthesize her dynamic smiles, winks, lip movements, and side-angles from "
-        f"@Image1 + {joined} so her face shape and facial features NEVER drift during active expressions; "
+        f"Multi-Expression Anatomical Anchor Lock ({joined} — ANATOMY ONLY, NEVER FREEZE POSE): In addition to @Image1 "
+        f"(primary face contour, skull ratio, and baseline features), {joined} are standalone single-portrait close-up "
+        f"expression detail references of the EXACT SAME INDIVIDUAL showing her real dynamic muscle movement, smile arch, "
+        f"upper-teeth alignment, eye-crinkle, and cheek contour. Strictly synthesize her dynamic smiles, winks, lip "
+        f"movements, and side-angles from @Image1 + {joined} so her face shape and facial features NEVER drift during "
+        f"active expressions; CRITICAL ANTI-STIFFNESS RULE: treat {joined} strictly as anatomical references for how her "
+        f"real mouth/eyes deform, NEVER lock or hold her head/face in the frozen static pose of those still photos—drive "
+        f"continuous living micro-motion, natural blinks, subtle breathing, and fluid transitions across every frame; "
         f"{anti_src}NEVER over-beautify into a generic narrow-chin influencer face, and NEVER render any grid, "
         f"contact-sheet, or split-screen layout from the reference images."
     )
 
 
-def resolve_cli_bin(cli_bin: str = "agy") -> str | None:
-    """解析本地 CLI 可执行路径（支持绝对路径、PATH 与 Windows 默认安装目录）。"""
+_CLI_VERIFY_CACHE: dict[str, dict] = {}
+_CLI_CACHE_LOCK = threading.RLock()
+
+PROVIDER_DEFAULT_MODELS: dict[str, list[dict[str, str]]] = {
+    "claude": [
+        {"id": "", "label": "跟随 Claude Code 默认模型"},
+        {"id": "sonnet", "label": "Claude Sonnet（推荐 · 视觉快稳）"},
+        {"id": "opus", "label": "Claude Opus（深度推理）"},
+        {"id": "haiku", "label": "Claude Haiku（极速轻量）"},
+    ],
+    "codex": [
+        {"id": "", "label": "跟随 Codex 默认模型"},
+        {"id": "gpt-5.4", "label": "GPT-5.4（推荐 · 视觉多模态）"},
+        {"id": "gpt-5.3-codex", "label": "GPT-5.3 Codex"},
+        {"id": "o3", "label": "OpenAI o3"},
+    ],
+    "gemini": [
+        {"id": "", "label": "跟随 Gemini CLI 默认模型"},
+        {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
+        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
+    ],
+}
+
+
+def clear_cli_cache() -> None:
+    with _CLI_CACHE_LOCK:
+        _CLI_VERIFY_CACHE.clear()
+
+
+def _iter_candidate_cli_paths(cli_bin: str = "agy") -> list[str]:
+    """按优先级收集本地 CLI 候选可执行路径（兼容 PATH、npm/pnpm/bun、.t3、.codex、.claude、.local 等安装位置）。"""
     raw = (cli_bin or "agy").strip()
     if not raw:
         raw = "agy"
-    p = Path(raw)
-    if p.exists() and p.is_file():
-        return str(p)
-    found = shutil.which(raw)
-    if found:
-        return found
+
+    cands: list[str] = []
+
+    def _add(p: str | Path | None) -> None:
+        if not p:
+            return
+        sp = str(p).strip()
+        if not sp:
+            return
+        pp = Path(sp)
+        if pp.exists() and pp.is_file():
+            norm = str(pp.resolve())
+            if norm not in cands:
+                cands.append(norm)
+
+    # 1. 显式绝对/相对路径
+    p_raw = Path(raw)
+    if p_raw.exists() and p_raw.is_file():
+        _add(p_raw)
+
+    # 2. 系统 PATH
+    _add(shutil.which(raw))
     if os.name == "nt":
         for ext in (".exe", ".cmd", ".bat"):
-            cand = shutil.which(raw + ext)
-            if cand:
-                return cand
-        if raw.lower() in ("agy", "agy.exe"):
-            default_win = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
-            if default_win.exists():
-                return str(default_win)
-    return None
+            _add(shutil.which(raw + ext))
+
+    # 3. 常见 Windows / Unix 本地 Agent 安装目录兜底扫描
+    base = Path(raw).stem.lower()
+    home = Path.home()
+    npm_dir = home / "AppData" / "Roaming" / "npm"
+    npm_mods = npm_dir / "node_modules"
+    pnpm_dir = home / "AppData" / "Local" / "pnpm"
+
+    if base in ("agy", "antigravity"):
+        _add(home / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
+        _add(home / ".gemini" / "antigravity" / "bin" / "agy.exe")
+        _add(home / ".local" / "bin" / "agy")
+    elif base == "claude":
+        for fixed in (
+            home / ".local" / "bin" / "claude.exe",
+            home / ".local" / "bin" / "claude",
+            home / ".claude" / "local" / "claude.exe",
+            home / ".claude" / "bin" / "claude.exe",
+            npm_dir / "claude.cmd",
+            pnpm_dir / "claude.cmd",
+            home / ".bun" / "bin" / "claude.exe",
+            npm_mods / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe",
+            npm_mods / "@anthropic-ai" / "claude-code" / "node_modules" / "@anthropic-ai" / "claude-code-win32-x64" / "claude.exe",
+        ):
+            _add(fixed)
+        # 兼容 npm 升级残留目录（例如 @anthropic-ai/.claude-code-xxxx/bin/claude.exe）
+        anth_dir = npm_mods / "@anthropic-ai"
+        if anth_dir.exists():
+            for sub in sorted(anth_dir.iterdir(), reverse=True):
+                if sub.is_dir() and "claude" in sub.name.lower():
+                    _add(sub / "bin" / "claude.exe")
+                    _add(sub / "node_modules" / "@anthropic-ai" / "claude-code-win32-x64" / "claude.exe")
+    elif base == "codex":
+        # 优先取最新版本（如 ~/.t3/tools/codex/0.172.0/bin/codex.exe）
+        t3_codex = home / ".t3" / "tools" / "codex"
+        if t3_codex.exists():
+            for ver_dir in sorted(t3_codex.iterdir(), reverse=True):
+                if ver_dir.is_dir():
+                    _add(ver_dir / "bin" / "codex.exe")
+                    _add(ver_dir / "bin" / "codex")
+        for fixed in (
+            home / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe",
+            home / ".codex" / "bin" / "codex.exe",
+            home / ".local" / "bin" / "codex.exe",
+            home / ".local" / "bin" / "codex",
+            npm_dir / "codex.cmd",
+            pnpm_dir / "codex.cmd",
+            home / ".bun" / "bin" / "codex.exe",
+            npm_mods / "@openai" / "codex" / "bin" / "codex.exe",
+        ):
+            _add(fixed)
+        openai_dir = npm_mods / "@openai"
+        if openai_dir.exists():
+            for p_exe in sorted(openai_dir.glob("**/bin/codex.exe"), reverse=True):
+                _add(p_exe)
+    elif base == "gemini":
+        for fixed in (
+            npm_dir / "gemini.cmd",
+            pnpm_dir / "gemini.cmd",
+            home / ".local" / "bin" / "gemini.exe",
+            home / ".local" / "bin" / "gemini",
+            home / ".bun" / "bin" / "gemini.exe",
+        ):
+            _add(fixed)
+
+    return cands
+
+
+def _probe_single_binary(exe_path: str) -> dict:
+    """实际执行 `--version` 验证单个可执行文件可用性（自动过滤损坏或 WinError 193/216 残片）。"""
+    try:
+        proc = subprocess.run(
+            [exe_path, "--version"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=12,
+            check=False,
+        )
+        raw_out = (proc.stdout or proc.stderr or "").strip()
+        ver = raw_out.splitlines()[0] if raw_out else ""
+        return {
+            "ok": proc.returncode == 0,
+            "resolved": exe_path,
+            "version": ver,
+            "error": "" if proc.returncode == 0 else (ver or f"exit={proc.returncode}"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "resolved": exe_path, "version": "", "error": str(exc)}
+
+
+def resolve_cli_bin(cli_bin: str = "agy", *, refresh: bool = False) -> str | None:
+    """解析本地 CLI 可执行路径，按候选列表自动跳过损坏残片并返回第一个可正常运行的真实可执行文件。"""
+    raw = (cli_bin or "agy").strip() or "agy"
+    cache_key = raw.lower()
+    if not refresh:
+        with _CLI_CACHE_LOCK:
+            cached = _CLI_VERIFY_CACHE.get(cache_key)
+            if cached and cached.get("ok") and cached.get("resolved") and Path(cached["resolved"]).exists():
+                return str(cached["resolved"])
+
+    cands = _iter_candidate_cli_paths(raw)
+    if not cands:
+        return None
+    if len(cands) == 1:
+        info = _probe_single_binary(cands[0])
+        with _CLI_CACHE_LOCK:
+            _CLI_VERIFY_CACHE[cache_key] = info
+        return cands[0] if info["ok"] else cands[0]
+
+    for cand in cands:
+        info = _probe_single_binary(cand)
+        if info["ok"]:
+            with _CLI_CACHE_LOCK:
+                _CLI_VERIFY_CACHE[cache_key] = info
+            return cand
+    return cands[0]
 
 
 def detect_cli_kind(resolved: str, cli_provider: str = "") -> str:
@@ -168,11 +327,11 @@ def detect_cli_kind(resolved: str, cli_provider: str = "") -> str:
     name = Path(resolved).name.lower()
     if name.startswith("agy") or "antigravity" in name:
         return "agy"
-    if name.startswith("claude"):
+    if "claude" in name:
         return "claude"
-    if name.startswith("codex"):
+    if "codex" in name:
         return "codex"
-    if name.startswith("gemini"):
+    if "gemini" in name:
         return "gemini"
     return "custom"
 
@@ -181,55 +340,75 @@ def _is_agy_binary(resolved: str) -> bool:
     return detect_cli_kind(resolved) == "agy"
 
 
-def check_gemini_cli(cli_bin: str = "agy", cli_provider: str = "") -> dict:
-    """检测本机指定 CLI 是否可用并返回版本号与协议类型。"""
-    resolved = resolve_cli_bin(cli_bin)
-    if not resolved:
+def _sanitize_model_for_kind(model: str, kind: str) -> str:
+    """防止把 agy 专属模型 ID（如 gemini-4-neon-medium）误传给 claude 或 codex 导致报错。"""
+    m = (model or "").strip()
+    if not m:
+        return ""
+    low = m.lower()
+    if kind == "claude":
+        if low.startswith(("gemini-", "gpt-", "o1", "o3", "o4")):
+            return ""
+    elif kind == "codex":
+        if low.startswith(("gemini-", "claude-")) or low in ("sonnet", "opus", "haiku"):
+            return ""
+    elif kind == "gemini":
+        if low.startswith(("claude-", "gpt-", "o1", "o3", "o4")) or low in ("sonnet", "opus", "haiku"):
+            return ""
+    return m
+
+
+def check_gemini_cli(cli_bin: str = "agy", cli_provider: str = "", *, refresh: bool = False) -> dict:
+    """检测本机指定 CLI 是否可用并返回版本号与协议类型（自动遍历候选路径跳过无效残片）。"""
+    raw = (cli_bin or "agy").strip() or "agy"
+    cache_key = raw.lower()
+    if not refresh:
+        with _CLI_CACHE_LOCK:
+            cached = _CLI_VERIFY_CACHE.get(cache_key)
+            if cached and cached.get("ok") and cached.get("resolved") and Path(cached["resolved"]).exists():
+                kind = detect_cli_kind(cached["resolved"], cli_provider)
+                return {**cached, "cli_kind": kind}
+
+    cands = _iter_candidate_cli_paths(raw)
+    if not cands:
         return {
             "ok": False,
             "resolved": "",
             "version": "",
-            "cli_kind": cli_provider or "agy",
+            "cli_kind": cli_provider or detect_cli_kind(raw),
             "error": (
-                f"未找到本地 CLI（{cli_bin}）。请先在本机安装 Antigravity CLI (agy) 或其他受支持的本地 CLI "
-                "并在设置中填入可执行路径。"
+                f"未找到本地 CLI（{raw}）。请确认本机已安装对应 CLI 或在设置中手动填入可执行文件绝对路径。"
             ),
         }
-    kind = detect_cli_kind(resolved, cli_provider)
-    try:
-        proc = subprocess.run(
-            [resolved, "--version"],
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            timeout=20,
-            check=False,
-        )
-        raw_out = (proc.stdout or proc.stderr or "").strip()
-        ver = raw_out.splitlines()[0] if raw_out else ""
-        return {
-            "ok": proc.returncode == 0,
-            "resolved": resolved,
-            "version": ver,
-            "cli_kind": kind,
-            "error": "" if proc.returncode == 0 else ver,
-        }
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "resolved": resolved, "version": "", "cli_kind": kind, "error": str(exc)}
+
+    last_res: dict | None = None
+    for cand in cands:
+        res = _probe_single_binary(cand)
+        if res["ok"]:
+            kind = detect_cli_kind(cand, cli_provider)
+            out = {**res, "cli_kind": kind}
+            with _CLI_CACHE_LOCK:
+                _CLI_VERIFY_CACHE[cache_key] = out
+            return out
+        last_res = res
+
+    kind = detect_cli_kind(cands[0], cli_provider)
+    return {**(last_res or {"ok": False, "resolved": cands[0], "version": "", "error": "无法执行"}), "cli_kind": kind}
 
 
-def detect_available_clis() -> list[dict]:
-    """自动扫描本机已安装的本地 AI CLI 工具（agy / gemini / claude / codex）。"""
+def detect_available_clis(*, refresh: bool = False) -> list[dict]:
+    """自动扫描本机已安装的本地 AI Agent CLI（agy / claude / codex / gemini）。"""
+    if refresh:
+        clear_cli_cache()
     catalog = [
-        ("agy", "Antigravity CLI (推荐 · 原生流式与视觉)", "agy"),
-        ("gemini", "Gemini CLI (@google/gemini-cli)", "gemini"),
+        ("agy", "Antigravity CLI (agy · 原生流式与视觉)", "agy"),
         ("claude", "Claude Code CLI (claude)", "claude"),
         ("codex", "Codex CLI (codex)", "codex"),
+        ("gemini", "Gemini CLI (gemini)", "gemini"),
     ]
     results: list[dict] = []
     for key, label, default_bin in catalog:
-        info = check_gemini_cli(default_bin, cli_provider=key)
+        info = check_gemini_cli(default_bin, cli_provider=key, refresh=refresh)
         results.append(
             {
                 "id": key,
@@ -244,9 +423,12 @@ def detect_available_clis() -> list[dict]:
     return results
 
 
-def list_agy_models(cli_bin: str = "agy") -> list[dict]:
-    """调用 `agy models` 获取当前账号可用的本地 CLI 模型列表。"""
-    resolved = resolve_cli_bin(cli_bin)
+def list_agy_models(cli_bin: str = "agy", cli_provider: str = "") -> list[dict]:
+    """获取指定本地 Agent CLI 可选模型列表（agy 实时查询 `agy models`，claude/codex/gemini 返回标准可选模型）。"""
+    resolved = resolve_cli_bin(cli_bin) or cli_bin
+    kind = detect_cli_kind(resolved, cli_provider)
+    if kind in PROVIDER_DEFAULT_MODELS:
+        return list(PROVIDER_DEFAULT_MODELS[kind])
     if not resolved or not _is_agy_binary(resolved):
         return []
     try:
@@ -412,12 +594,15 @@ def _run_cli_headless(
 
     kind = detect_cli_kind(resolved, cli_provider)
     is_agy = kind == "agy"
+    effective_model = _sanitize_model_for_kind(model, kind)
     prompt_file = work_dir / "prompt_input.txt"
     prompt_file.write_text(prompt_text, encoding="utf-8")
     schema_file = work_dir / "output_schema.json"
+    codex_last_msg = work_dir / "codex_last_message.txt"
     if schema is not None:
         schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
 
+    stdin_payload: str | None = None
     out_fmt = "stream-json" if is_agy else "json"
     if kind == "agy":
         cmd = [
@@ -434,31 +619,60 @@ def _run_cli_headless(
             "--print-timeout",
             f"{timeout}s",
         ]
-        if model.strip():
-            cmd.extend(["--model", model.strip()])
+        if effective_model:
+            cmd.extend(["--model", effective_model])
         if schema is not None:
             cmd.extend(["--json-schema", str(schema_file)])
     elif kind == "claude":
-        cmd = [resolved, "-p", prompt_text, "--output-format", "json", "--add-dir", str(work_dir)]
-        if model.strip():
-            cmd.extend(["--model", model.strip()])
+        cmd = [
+            resolved,
+            "-p",
+            "--output-format",
+            "json",
+            "--add-dir",
+            str(work_dir),
+            "--allowedTools",
+            "Read",
+        ]
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        stdin_payload = prompt_text
     elif kind == "codex":
-        cmd = [resolved, "exec", prompt_text]
-        if model.strip():
-            cmd.extend(["-m", model.strip()])
+        cmd = [
+            resolved,
+            "exec",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "--color",
+            "never",
+            "-o",
+            str(codex_last_msg),
+        ]
+        if effective_model:
+            cmd.extend(["-m", effective_model])
+        if schema is not None:
+            cmd.extend(["--output-schema", str(schema_file)])
+        # 自动把工作目录内的视觉参考图通过 `-i` 挂载给 Codex 多模态视觉
+        for img_p in sorted(work_dir.iterdir()):
+            if img_p.is_file() and img_p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                cmd.extend(["-i", str(img_p)])
+        cmd.append("-")
+        stdin_payload = prompt_text
     elif kind == "custom" and custom_args_template.strip():
         rendered = custom_args_template.format(
             prompt=prompt_text,
             prompt_file=str(prompt_file),
             work_dir=str(work_dir),
             schema_file=str(schema_file),
-            model=model.strip(),
+            model=effective_model,
         )
         cmd = [resolved] + shlex.split(rendered, posix=(os.name != "nt"))
     else:
         cmd = [resolved, "-p", prompt_text, "--output-format", "json"]
-        if model.strip():
-            cmd.extend(["-m", model.strip()])
+        if effective_model:
+            cmd.extend(["-m", effective_model])
 
     started_at = time.time()
     emit(
@@ -466,7 +680,7 @@ def _run_cli_headless(
             "type": "start",
             "cli_bin": resolved,
             "cli_kind": kind,
-            "model": model.strip() or "(默认模型)",
+            "model": effective_model or "(默认模型)",
             "output_format": out_fmt,
         }
     )
@@ -474,6 +688,7 @@ def _run_cli_headless(
     proc = subprocess.Popen(
         cmd,
         cwd=str(work_dir),
+        stdin=subprocess.PIPE if stdin_payload is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -481,6 +696,12 @@ def _run_cli_headless(
         errors="replace",
         bufsize=1,
     )
+    if stdin_payload is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_payload)
+            proc.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     stderr_lines: list[str] = []
 
@@ -607,6 +828,11 @@ def _run_cli_headless(
             raise RuntimeError(f"agy CLI 返回异常状态 ({meta['status']}): {final_response or full_stderr[-400:]}")
         text = final_response or "".join(streamed_text_parts).strip() or _extract_cli_text(full_stdout)
         return text, meta
+
+    if kind == "codex" and codex_last_msg.exists():
+        last_txt = codex_last_msg.read_text(encoding="utf-8", errors="replace").strip()
+        if last_txt:
+            return last_txt, meta
 
     return _extract_cli_text(full_stdout), meta
 
@@ -752,6 +978,9 @@ def write_muse_prompt_with_gemini(
     costume_ref_label: str = "",
     pose_ref_path: Path | None = None,
     pose_ref_label: str = "",
+    expression_motion_timeline: str = "",
+    motion_driver_sheet_path: Path | None = None,
+    motion_driver_label: str = "",
     natural_vivacity: bool = True,
     vivacity_level: str = "natural",
     face_only: bool = True,
@@ -812,6 +1041,13 @@ def write_muse_prompt_with_gemini(
             shutil.copy2(expression_sheet_path, dst_sheet)
             file_instructions.append(
                 f"{seq}. Full expression reference overview (FOR YOUR VISUAL ANATOMY ANALYSIS ONLY — NOT uploaded as a grid to Muse): `{dst_sheet}`"
+            )
+            seq += 1
+        if motion_driver_sheet_path and motion_driver_sheet_path.exists():
+            dst_md = work / "motion_driver_sheet.jpg"
+            shutil.copy2(motion_driver_sheet_path, dst_md)
+            file_instructions.append(
+                f"{seq}. Real Human Expression-Action Driving Video 2fps Contact Sheet (uploaded as @Video1 — {motion_driver_label or 'expression driver'}; copy ONLY natural micro-expression timing, blinking, and head/shoulder rhythm from @Video1, completely replace person/outfit/background): `{dst_md}`"
             )
 
         pitfall_lines = "\n".join(
@@ -876,6 +1112,17 @@ def write_muse_prompt_with_gemini(
         )
         # 若用户旧自定义母版中未包含新增占位符，按模式补充确保生效（复刻模式不注入冲突的动作/表情覆盖）
         extra_blocks = []
+        if expression_motion_timeline.strip():
+            extra_blocks.append(
+                "Mandatory Synthesized Expression-Action Performance Timeline (incorporate every timestamped micro-expression beat smoothly into Section 5 to eliminate any static-image stiffness):\n"
+                + expression_motion_timeline.strip()
+            )
+        if motion_driver_label.strip() and generation_mode == "similar_type":
+            extra_blocks.append(
+                f"REAL MOTION DRIVER OVERRIDE: Because the user attached a real human expression-action driving video (`{motion_driver_label}`) as @Video1, "
+                "DO reference @Video1 strictly as the living micro-expression, blink-cadence, and head/shoulder kinetic motion driver, "
+                "while keeping 100% of face identity locked to @Image1 and completely replacing outfit & background."
+            )
         if generation_mode == "similar_type":
             if expression_text.strip() and "{expression}" not in raw_tpl:
                 extra_blocks.append(f"Selected Expression Direction: {expression_text.strip()}")

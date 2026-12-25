@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Callable
 
 from .douyin_parser import extract_douyin_links
-from .gacha_engine import GachaBatchEngine
+from .gacha_engine import GachaBatchEngine, _summarize_workflow_nodes
 from .gemini_cli import _extract_json_block, _run_cli_headless
+from .muse_client import OMNI
 from .pose_gallery import PoseGalleryStore
+from .preset_store import PresetStore
 
 DIRECTOR_PLAN_SCHEMA = {
     "type": "object",
@@ -46,6 +48,8 @@ class WorkflowChatDirector:
         *,
         data_dir: Path,
         pose_gallery: PoseGalleryStore,
+        presets: PresetStore | None = None,
+        expression_motions=None,
         get_gacha_engine_fn: Callable[[], GachaBatchEngine],
         list_characters_fn: Callable[[], list[dict]],
         load_state_fn: Callable[[], dict],
@@ -53,6 +57,8 @@ class WorkflowChatDirector:
     ) -> None:
         self.history_file = data_dir / "director_chat.json"
         self.pose_gallery = pose_gallery
+        self.presets = presets
+        self.expression_motions = expression_motions
         self.get_gacha_engine = get_gacha_engine_fn
         self.list_characters = list_characters_fn
         self.load_state = load_state_fn
@@ -135,7 +141,8 @@ class WorkflowChatDirector:
 
         count = self._parse_count(msg, default=2)
         cand = next((c for c in ready_candidates if c["id"] == preferred_candidate_id), None)
-        if not cand and ready_candidates and (mode == "exact_replica" or any(k in msg for k in ("爆款", "第一条", "最新", "这条", "视频"))):
+        # 绝不背着用户偷偷绑定未选中的素材视频；仅当用户明确在话里指定“最新/第一条”时才兜底取最新一条
+        if not cand and not douyin_url and ready_candidates and any(k in msg for k in ("最新视频", "最新一条", "第一条")):
             cand = ready_candidates[0]
         default_dur = round(float(cand.get("duration") or 10)) if cand else 10
         duration = self._parse_duration(msg, default=default_dur)
@@ -157,42 +164,54 @@ class WorkflowChatDirector:
         elif not face_only and not chosen_costumes and rec_costumes:
             chosen_costumes = rec_costumes[:count]
 
-        # 是否只是想先找图/挑图而不立刻开跑
+        # 严格尊重 auto_launch 开关：默认先创建工作流供用户确认绑定素材与节点，绝不未经确认偷偷扣额度开跑！
         browse_only = any(k in msg for k in ("只找", "先看看", "先推荐", "先挑", "先帮我找", "别开始", "先不跑"))
-        explicit_launch = any(k in msg for k in ("直接跑", "帮我跑", "开始", "生成", "抽卡", "开跑", "出片", "来", "做"))
-        should_launch = (auto_launch or explicit_launch) and not browse_only
+        should_launch = bool(auto_launch) and not browse_only
 
-        # 如果复刻模式既没链接也没现成爆款，先提示选视频
+        # 如果复刻模式既没链接也没在顶部选中素材视频，提示用户先选素材视频
         missing_source_hint = ""
         if mode == "exact_replica" and not douyin_url and not cand:
             should_launch = False
-            missing_source_hint = "当前爆款库里还没有已下载的视频，请直接把抖音分享链接发给我或上传一段本地 MP4，我马上为您启动纯净换脸复刻。"
+            missing_source_hint = "您当前尚未选择参考素材视频。请先在上方「参考素材」下拉框点选一条素材视频（或点「传MP4」/ 直接粘贴抖音链接），选好后再发送或点工作流卡片的「一键跑通」。"
 
+        cand_title = (cand.get("title") or cand.get("url") or "") if cand else ""
         if mode == "exact_replica":
             mode_desc = "爆款复刻（纯净换脸，保留原片服化道与动作）" if face_only else "爆款复刻（防查重换装版）"
-            ref_desc = f"对标原片《{(cand or {}).get('title', douyin_url[:24])}》" if (cand or douyin_url) else "等待提供参考视频"
+            ref_desc = f"绑定参考素材《{cand_title[:28] or douyin_url[:24]}》" if (cand or douyin_url) else "尚未绑定参考素材"
             reply = (
                 missing_source_hint
-                or f"已为您编排【{mode_desc}】全自动流水线：人模锁定「{character['name']}」（已开启自然活人去僵与 8 宫格动态表情锚点），{ref_desc}，准备自动生成 {count} 张抽卡并由本地模型 6 关验收。"
+                or f"已为您编排【{mode_desc}】工作流：人模锁定「{character['name']}」，{ref_desc}，预计抽 {count} 张并由本地模型 6 关验收。"
             )
         else:
             c_names = "、".join(c["title"][:14] for c in chosen_costumes[:2]) if chosen_costumes else "AI 自动搭配"
             p_names = "、".join(p["title"][:14] for p in chosen_poses[:2]) if chosen_poses else "AI 自动编舞"
+            ref_part = f"参考素材《{cand_title[:24]}》" if cand_title else ("参考抖音链接" if douyin_url else "无参考视频（纯原创模式）")
             reply = (
-                f"已为您编排【同类爆款二创】全自动流水线：基于人模「{character['name']}」结合您的想法，"
-                f"从姿势与服装图库为您匹配了参考服装（{c_names}）与参考姿势（{p_names}），将自动产出 {count} 张不同风味的同类型抽卡并经本地模型 6 关验收。"
-                f"您也可以直接点选下方任意服装/姿势图替换后再一键开跑。"
+                f"已为您编排【同类爆款二创】工作流：人模「{character['name']}」，{ref_part}，"
+                f"已匹配参考服装（{c_names}）与参考姿势（{p_names}），预计抽 {count} 张并经本地模型 6 关验收。"
             )
 
+        # 若对标爆款已有深度拆解报告（来自 viral-video-deconstructor skill），自动融入其二创公式与运镜洞察
+        bd_brief = ""
+        if cand and isinstance(cand.get("breakdown"), dict):
+            an = cand["breakdown"].get("analysis") or {}
+            rf = an.get("remix_formula") or {}
+            cm = an.get("camera_cinematography") or {}
+            brief_txt = str(rf.get("director_brief_zh") or "").strip()
+            cam_txt = str(cm.get("camera_movements") or "").strip()
+            if brief_txt or cam_txt:
+                bd_brief = f"【已融合爆款深度拆解公式】{brief_txt}" + (f"（运镜参考：{cam_txt}）" if cam_txt else "")
+
         return {
-            "reply_zh": reply,
+            "reply_zh": reply + (f"\n{bd_brief}" if bd_brief and mode == "similar_type" else ""),
             "mode": mode,
             "face_only": face_only,
             "character_id": character["id"],
             "character_name": character["name"],
             "candidate_id": "" if douyin_url else (cand["id"] if cand else ""),
+            "candidate_title": "" if douyin_url else cand_title,
             "douyin_url": douyin_url,
-            "idea": msg,
+            "idea": (f"{msg}\n{bd_brief}".strip() if bd_brief and mode == "similar_type" else msg),
             "count": count,
             "duration": duration,
             "vivacity_level": vivacity,
@@ -216,10 +235,13 @@ class WorkflowChatDirector:
         st = self.load_state()
         ready_cands = [c for c in st.get("candidates", []) if c.get("status") == "ready"]
         preferred_cand_id = str(body.get("candidate_id") or "").strip()
-        auto_launch = bool(body.get("auto_launch", True))
+        auto_launch = bool(body.get("auto_launch", False))
         use_cli = bool(body.get("use_cli", False))
         dry_run = bool(body.get("dry_run", False))
         prompt_engine = str(body.get("prompt_engine") or "cli").strip().lower()
+        cli_provider = str(body.get("cli_provider") or "").strip().lower()
+        video_model = str(body.get("video_model") or "muse-video-2.0").strip() or "muse-video-2.0"
+        video_resolution = str(body.get("video_resolution") or "720p").strip() or "720p"
 
         # 解析用户已手动点选的服装/姿势参考 ID
         pinned_costumes: list[dict] = []
@@ -232,6 +254,8 @@ class WorkflowChatDirector:
             it = self.pose_gallery.get_item(str(raw_id))
             if it:
                 pinned_poses.append(it)
+        pinned_motion_ids = [str(x).strip() for x in (body.get("motion_ids") or []) if str(x).strip()]
+        pinned_motions = self.expression_motions.get_items_by_ids(pinned_motion_ids) if (pinned_motion_ids and self.expression_motions) else []
 
         # 从 ai-pose-gallery-zh 本地索引中实时检索最匹配的服装 & 姿势卡片供用户直观参考挑选
         rec_costumes = self.pose_gallery.recommend_for_text(message, kind="costume", limit=6)
@@ -300,6 +324,18 @@ class WorkflowChatDirector:
             except Exception:  # noqa: BLE001
                 pass
 
+        # 若用户已挑选表情动作库胶囊/驱动视频，直接纳入工作流；同类二创未挑选时由 AI 自动匹配 3 段去僵动态表情动作连招
+        chosen_motions = list(pinned_motions)
+        if not chosen_motions and plan["mode"] == "similar_type" and self.expression_motions:
+            chosen_motions = self.expression_motions.recommend_for_text(message, limit=3)
+        chosen_motion_ids = [m["id"] for m in chosen_motions]
+        plan["motion_ids"] = chosen_motion_ids
+        plan["motion_names"] = [m["name"] for m in chosen_motions]
+        plan["video_model"] = video_model
+        plan["video_resolution"] = video_resolution
+        if video_model == OMNI:
+            plan["duration"] = max(3, min(15, int(plan.get("duration") or 10)))
+
         # 记录用户消息
         user_msg = {
             "id": f"msg_{uuid.uuid4().hex[:8]}",
@@ -307,44 +343,88 @@ class WorkflowChatDirector:
             "text": message,
             "pinned_costumes": pinned_costumes,
             "pinned_poses": pinned_poses,
+            "pinned_motion_names": [m["name"] for m in pinned_motions],
             "time": _now_iso(),
         }
         self._append_msg(user_msg)
 
-        # 若满足自动启动条件，直接触发平台全自动抽卡！
-        started_batch = None
+        # 第一步：无论是否立刻开跑，先由 AI 创建并持久化一个真实完整的一等工作流（含完整节点、连线、6关QA与iPhone封装）
+        gacha = self.get_gacha_engine()
+        created_workflow: dict | None = None
+        wf_node_labels: list[str] = []
         launch_error = ""
-        if plan.get("should_launch"):
+        try:
+            created_workflow = gacha.create_workflow_from_spec(
+                {
+                    "mode": plan["mode"],
+                    "face_only": plan["face_only"],
+                    "character_id": plan["character_id"],
+                    "candidate_id": plan["candidate_id"],
+                    "douyin_url": plan["douyin_url"],
+                    "idea": plan["idea"],
+                    "duration": plan["duration"],
+                    "aspect_ratio": "9:16",
+                    "natural_vivacity": plan["natural_vivacity"],
+                    "vivacity_level": plan["vivacity_level"],
+                    "costume_refs": plan["costume_refs"],
+                    "pose_refs": plan["pose_refs"],
+                    "motion_ids": chosen_motion_ids,
+                    "video_model": video_model,
+                    "video_resolution": video_resolution,
+                    "cli_provider": cli_provider,
+                    "dry_run": dry_run,
+                    "prompt_engine": prompt_engine,
+                }
+            )
+            wf_node_labels = _summarize_workflow_nodes(created_workflow.get("nodes") or [])
+            plan["workflow_id"] = created_workflow["id"]
+            plan["workflow_name"] = created_workflow["name"]
+            plan["workflow_node_labels"] = wf_node_labels
+        except Exception as exc:  # noqa: BLE001
+            launch_error = f"创建工作流失败：{exc}"
+
+        # 第二步：若满足一键跑通条件，严格基于刚创建的真实工作流一键启动多卡抽卡！
+        started_batch = None
+        if created_workflow and plan.get("should_launch"):
             try:
-                started_batch = self.get_gacha_engine().start_batch(
-                    {
-                        "mode": plan["mode"],
-                        "face_only": plan["face_only"],
-                        "character_id": plan["character_id"],
-                        "candidate_id": plan["candidate_id"],
-                        "douyin_url": plan["douyin_url"],
-                        "idea": plan["idea"],
-                        "count": plan["count"],
-                        "duration": plan["duration"],
-                        "aspect_ratio": "9:16",
-                        "natural_vivacity": plan["natural_vivacity"],
-                        "vivacity_level": plan["vivacity_level"],
-                        "costume_refs": plan["costume_refs"],
-                        "pose_refs": plan["pose_refs"],
-                        "dry_run": dry_run,
-                        "prompt_engine": prompt_engine,
-                    }
+                started_batch = gacha.start_batch_from_workflow(
+                    created_workflow["id"],
+                    count=plan["count"],
+                    costume_refs=plan["costume_refs"],
+                    pose_refs=plan["pose_refs"],
+                    motion_ids=chosen_motion_ids or None,
+                    cli_provider=cli_provider,
+                    dry_run=dry_run,
+                    prompt_engine=prompt_engine,
+                    video_model=video_model,
+                    video_resolution=video_resolution,
                 )
             except Exception as exc:  # noqa: BLE001
                 launch_error = str(exc)
 
+        motion_notice = (
+            f"\n已合成动态表情动作连招：{' → '.join(plan['motion_names'])}（彻底替代静态表情图，解除僵硬神态）。"
+            if plan.get("motion_names")
+            else ""
+        )
+        wf_notice = ""
+        if created_workflow:
+            chain_str = " → ".join(wf_node_labels)
+            if started_batch:
+                wf_notice = f"\n已先自动创建并保存工作流「{created_workflow['name']}」（{chain_str}），并已基于该工作流一键启动 {plan['count']} 张抽卡。"
+            else:
+                wf_notice = f"\n已先自动创建并保存工作流「{created_workflow['name']}」（{chain_str}）。您可在下方工作流卡片直接点「一键跑通」，或进入画布微调节点后再跑。"
+
         assistant_msg = {
             "id": f"msg_{uuid.uuid4().hex[:8]}",
             "role": "assistant",
-            "text": plan["reply_zh"] + (f"\n（提示：{launch_error}）" if launch_error else ""),
+            "text": plan["reply_zh"] + motion_notice + wf_notice + (f"\n（提示：{launch_error}）" if launch_error else ""),
             "plan": plan,
             "recommended_costumes": rec_costumes,
             "recommended_poses": rec_poses,
+            "workflow_id": created_workflow["id"] if created_workflow else "",
+            "workflow_name": created_workflow["name"] if created_workflow else "",
+            "workflow_node_labels": wf_node_labels,
             "batch_id": started_batch["id"] if started_batch else "",
             "time": _now_iso(),
         }
@@ -355,6 +435,7 @@ class WorkflowChatDirector:
             "user_message": user_msg,
             "assistant_message": assistant_msg,
             "plan": plan,
+            "workflow": created_workflow,
             "recommended_costumes": rec_costumes,
             "recommended_poses": rec_poses,
             "batch": started_batch,

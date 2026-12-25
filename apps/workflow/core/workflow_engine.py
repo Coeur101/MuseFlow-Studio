@@ -2,7 +2,6 @@
 """可拖拽连线 DAG 工作流执行引擎（本地独立运行 · 强制本地模型 QA 验收 · 实时 SSE 推流）。"""
 
 from __future__ import annotations
-from .muse_client import OMNI, video_options
 
 import collections
 import datetime
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .douyin_parser import parse_and_download_douyin
+from .muse_client import OMNI, video_options
 from .gemini_cli import (
     compute_file_sha256,
     review_video_with_gemini,
@@ -26,6 +26,7 @@ from .video_ops import (
     inject_iphone18pro_metadata,
     make_contact_sheet,
     register_asset,
+    strip_c2pa_from_mp4,
 )
 
 
@@ -59,6 +60,8 @@ class WorkflowEngine:
         path_to_web_url_fn: Callable[[str], str],
         fetch_muse_media_fn: Callable[..., dict],
         load_muse_media_cache_fn: Callable[[], dict | None] | None = None,
+        plugins=None,
+        expression_motions=None,
     ) -> None:
         self.data_dir = data_dir
         self.inputs_dir = inputs_dir
@@ -68,6 +71,8 @@ class WorkflowEngine:
         self.runs_dir = data_dir / "workflow_runs"
         self.runs_file = data_dir / "workflow_runs.json"
         self.pitfalls = pitfalls
+        self.plugins = plugins
+        self.expression_motions = expression_motions
         self.load_settings = load_settings_fn
         self.load_state = load_state_fn
         self.save_state = save_state_fn
@@ -553,11 +558,20 @@ class WorkflowEngine:
         if cand_id:
             cand = next((c for c in st.get("candidates", []) if c.get("id") == cand_id), None)
         if not cand and douyin_url:
-            self._append_log(run_id, node_id, f"正在解析并下载抖音无水印视频: {douyin_url}")
-            res = parse_and_download_douyin(douyin_url, self.inputs_dir)
+            self._append_log(run_id, node_id, f"正在调用视频插件解析并下载抖音无水印视频: {douyin_url}")
+            if self.plugins:
+                res = self.plugins.invoke("douyin_watermark_free", {"url": douyin_url, "out_dir": str(self.inputs_dir)})["result"]
+            else:
+                res = parse_and_download_douyin(douyin_url, self.inputs_dir)
             vid_path = Path(res["local_video"])
             sheet_path = self.inputs_dir / f"{vid_path.stem}_ref_sheet.jpg"
-            sheet_info = make_contact_sheet(vid_path, sheet_path, fps=fps)
+            if self.plugins and self.plugins.is_enabled("contact_sheet_extractor"):
+                sheet_info = self.plugins.invoke(
+                    "contact_sheet_extractor",
+                    {"video_path": str(vid_path), "output_path": str(sheet_path), "fps": fps},
+                )
+            else:
+                sheet_info = make_contact_sheet(vid_path, sheet_path, fps=fps)
             summary = sheet_info["summary"]
             register_asset(
                 self.outputs_dir,
@@ -782,6 +796,7 @@ class WorkflowEngine:
             "costume_ref_label": "" if face_only else str(data.get("costume_ref_label") or "").strip(),
             "pose_ref_path": "" if gen_mode != "similar_type" else str(data.get("pose_ref_path") or "").strip(),
             "pose_ref_label": "" if gen_mode != "similar_type" else str(data.get("pose_ref_label") or "").strip(),
+            "motion_ids": [str(x).strip() for x in (data.get("motion_ids") or []) if str(x).strip()],
             "duration": max(4, min(30, int(data.get("duration") or 10))),
             "aspect_ratio": str(data.get("aspect_ratio") or "9:16"),
         }
@@ -820,6 +835,42 @@ class WorkflowEngine:
 
         natural_vivacity = bool(face_in.get("natural_vivacity", True))
         vivacity_level = str(face_in.get("vivacity_level") or "natural")
+
+        # 若配置了「表情动作库」有序胶囊或真人驱动视频，调用可插拔合成插件生成逐秒微表情表演时间轴
+        motion_ids = [str(x).strip() for x in (style_in.get("motion_ids") or []) if str(x).strip()]
+        motion_prompt_en = ""
+        motion_timeline_zh = ""
+        motion_tile_kws: list[str] = []
+        motion_driver_video_path = ""
+        motion_driver_sheet_path: Path | None = None
+        motion_driver_label = ""
+        if motion_ids and self.expression_motions:
+            motion_items = self.expression_motions.get_items_by_ids(motion_ids)
+            if motion_items:
+                if self.plugins and self.plugins.is_enabled("expression_motion_synthesizer"):
+                    syn = self.plugins.invoke(
+                        "expression_motion_synthesizer",
+                        {"items": motion_items, "duration": duration, "vivacity_level": vivacity_level},
+                    )
+                else:
+                    syn = {}
+                motion_prompt_en = str(syn.get("prompt_block_en") or "").strip()
+                motion_timeline_zh = str(syn.get("timeline_zh") or "").strip()
+                motion_tile_kws = [str(k) for k in (syn.get("recommended_tile_keywords") or []) if k]
+                drv_v = str(syn.get("motion_driver_video_path") or "").strip()
+                drv_s = str(syn.get("motion_driver_sheet_path") or "").strip()
+                if drv_v and Path(drv_v).exists():
+                    motion_driver_video_path = drv_v
+                    motion_driver_label = str(syn.get("motion_driver_label") or "")
+                if drv_s and Path(drv_s).exists():
+                    motion_driver_sheet_path = Path(drv_s)
+                self._append_log(
+                    run_id,
+                    node_id,
+                    f"[表情动作合成] 已合成 {len(motion_items)} 段动态表情动作时间轴"
+                    + (f"（含真人驱动视频：{motion_driver_label}）" if motion_driver_label else "（纯动力学去僵时间轴）"),
+                )
+
         use_expr_pack = bool(face_in.get("use_expression_pack", False))
         max_expr_slots = 1 if costume_ref_path else int(face_in.get("max_expression_refs") or 2)
         picked_tiles = (
@@ -828,7 +879,7 @@ class WorkflowEngine:
                 pick_mode=str(face_in.get("expression_pick_mode") or "auto"),
                 selected_ids=face_in.get("selected_tile_ids") or [],
                 max_refs=max_expr_slots,
-                expression_hint=f"{expression_label} {expression}",
+                expression_hint=f"{expression_label} {expression} {' '.join(motion_tile_kws)}",
                 exclude_path=str(face_in.get("character_path") or ""),
             )
             if use_expr_pack
@@ -876,6 +927,7 @@ class WorkflowEngine:
                     x
                     for x in (
                         f"Opening/Key Pose Guidance: {pose_ref_label}" if pose_ref_label and gen_mode == "similar_type" else "",
+                        motion_prompt_en,
                         expression,
                         action,
                         choreo_note,
@@ -959,6 +1011,9 @@ class WorkflowEngine:
                 costume_ref_label=costume_ref_label,
                 pose_ref_path=pose_ref_path,
                 pose_ref_label=pose_ref_label,
+                expression_motion_timeline=motion_prompt_en,
+                motion_driver_sheet_path=motion_driver_sheet_path,
+                motion_driver_label=motion_driver_label,
                 natural_vivacity=natural_vivacity,
                 vivacity_level=vivacity_level,
                 face_only=face_only,
@@ -999,6 +1054,10 @@ class WorkflowEngine:
             "costume_ref_label": costume_ref_label,
             "pose_ref_path": str(pose_ref_path) if pose_ref_path else "",
             "pose_ref_label": pose_ref_label,
+            "motion_ids": motion_ids,
+            "motion_timeline_zh": motion_timeline_zh,
+            "motion_driver_video_path": motion_driver_video_path,
+            "motion_driver_label": motion_driver_label,
             "natural_vivacity": natural_vivacity,
             "vivacity_level": vivacity_level,
         }
@@ -1010,7 +1069,10 @@ class WorkflowEngine:
 
         gen_mode = str(data.get("generation_mode") or prompt_in.get("generation_mode") or "exact_replica")
         prompt_text = str(data.get("_override_prompt") or prompt_in.get("prompt") or "").strip()
-        duration = max(3 if data.get("video_model") == OMNI else 4, min(30, int(data.get("duration") or prompt_in.get("duration") or round(video_in.get("duration") or 10))))
+        duration = max(
+            3 if data.get("video_model") == OMNI else 4,
+            min(30, int(data.get("duration") or prompt_in.get("duration") or round(video_in.get("duration") or 10))),
+        )
         aspect_ratio = str(data.get("aspect_ratio") or prompt_in.get("aspect_ratio") or "9:16")
 
         reuse_job_id = str(data.get("reuse_existing_job_id") or "").strip()
@@ -1036,9 +1098,9 @@ class WorkflowEngine:
             }
 
         if not prompt_text:
-            raise RuntimeError("视频生成节点未收到上游提示词，请将『本地 CLI 写词与预检』连线到本节点的 prompt 端口。")
+            raise RuntimeError("Muse 生成节点未收到上游提示词，请将『本地 CLI 写词与预检』连线到本节点的 prompt 端口。")
         if not face_in.get("character_path") or not Path(face_in["character_path"]).exists():
-            raise RuntimeError("视频生成节点缺少有效基础人模，请连线『基础人模锁定』节点。")
+            raise RuntimeError("Muse 生成节点缺少有效基础人模，请连线『基础人模锁定』节点。")
         if gen_mode == "exact_replica" and (not video_in.get("video_path") or not Path(video_in["video_path"]).exists()):
             raise RuntimeError("完整动作复刻模式需要连线『爆款视频源』节点并提供已下载参考视频。")
 
@@ -1048,7 +1110,7 @@ class WorkflowEngine:
             self._append_log(
                 run_id,
                 node_id,
-                f"[Dry-Run 演练模式] 已校验模式={gen_mode}、时长={duration}s、画幅={aspect_ratio}、提示词长度={len(prompt_text)} 字符（未消耗生成额度）",
+                f"[Dry-Run 演练模式] 已校验模型={options['video_model']}、模式={gen_mode}、时长={duration}s、画幅={aspect_ratio}、提示词长度={len(prompt_text)} 字符（未消耗生成额度）",
             )
             return {
                 **options,
@@ -1067,14 +1129,26 @@ class WorkflowEngine:
 
         client = self.make_muse_client()
         raw_out = run_dir / f"{node_id}_raw_{int(time.time())}.mp4"
-        vid_arg = Path(video_in["video_path"]) if gen_mode != "similar_type" and video_in.get("video_path") else None
+        motion_drv_str = str(prompt_in.get("motion_driver_video_path") or "").strip()
+        motion_drv_path = Path(motion_drv_str) if motion_drv_str and Path(motion_drv_str).exists() else None
+        if gen_mode != "similar_type" and video_in.get("video_path"):
+            vid_arg = Path(video_in["video_path"])
+        elif gen_mode == "similar_type" and motion_drv_path:
+            vid_arg = motion_drv_path
+            self._append_log(
+                run_id,
+                node_id,
+                f"[表情动作驱动视频] 已将「{prompt_in.get('motion_driver_label') or motion_drv_path.name}」作为 @Video1 动力学驱动源传入 Muse（仅驱动微表情与头肩节奏）",
+            )
+        else:
+            vid_arg = None
         poll_interval = max(4, min(30, int(data.get("poll_interval") or 8)))
         max_wait = max(120, min(1200, int(data.get("max_wait") or 700)))
 
         # 仅读取本机已有缓存快照（0ms，不发起网络请求也不抢占 muse2api 浏览器槽位）
         known_names: set[str] = set()
         try:
-            cached_cloud = self.load_muse_media_cache() if not is_flow and self.load_muse_media_cache else None
+            cached_cloud = self.load_muse_media_cache() if (not is_flow and self.load_muse_media_cache) else None
             if isinstance(cached_cloud, dict):
                 known_names = {str(m.get("name") or "") for m in (cached_cloud.get("media") or []) if m.get("name")}
         except Exception:  # noqa: BLE001
@@ -1093,9 +1167,20 @@ class WorkflowEngine:
         cos_str = str(prompt_in.get("costume_ref_path") or "").strip()
         costume_ref_path = Path(cos_str) if cos_str and Path(cos_str).exists() else None
 
+        plugins = getattr(self, "plugins", None)
+
+        def _video_opt(vp: Path, tmp_dir: Path) -> Path:
+            if plugins:
+                if not plugins.is_enabled("video_upload_optimizer"):
+                    _log("[视频插件] 上传前压制插件已关闭，直接透传原视频文件")
+                    return vp
+                r = plugins.invoke("video_upload_optimizer", {"video_path": str(vp), "work_dir": str(tmp_dir)})
+                return Path(r["output_path"])
+            return vp
+
         task_id_holder = {"id": ""}
 
-        def remember_task(tid):
+        def remember_task(tid: str) -> None:
             task_id_holder["id"] = tid
             self._set_node_state(run_id, node_id, status="running", output={**options, "task_id": tid})
 
@@ -1112,6 +1197,7 @@ class WorkflowEngine:
                 output_path=raw_out,
                 log_fn=_log,
                 generation_mode=gen_mode,
+                video_optimizer_fn=_video_opt if plugins else None,
                 on_task_created=remember_task,
                 poll_interval=poll_interval,
                 max_wait=max_wait,
@@ -1238,23 +1324,45 @@ class WorkflowEngine:
         qa_vivacity = bool(face_in.get("natural_vivacity", True))
         qa_face_only = bool(prompt_in.get("face_only", False))
 
-        qa_res = review_video_with_gemini(
-            cli_bin=cli_bin,
-            model=model,
-            ref_sheet_path=ref_sheet,
-            qa_sheet_path=qa_sheet,
-            face_model_path=face_path,
-            current_prompt=prompt_used,
-            generation_mode=gen_mode,
-            expression_ref_paths=qa_expr_paths,
-            expression_sheet_path=qa_expr_sheet,
-            natural_vivacity=qa_vivacity,
-            face_only=qa_face_only,
-            raw_video_path=raw_path,
-            cli_provider=cli_provider,
-            custom_args_template=custom_tpl,
-            on_event=_on_qa_evt,
-        )
+        if self.plugins:
+            qa_res = self.plugins.invoke(
+                "local_model_qa_gate",
+                {
+                    "cli_bin": cli_bin,
+                    "model": model,
+                    "ref_sheet_path": str(ref_sheet) if ref_sheet else "",
+                    "qa_sheet_path": str(qa_sheet),
+                    "face_model_path": str(face_path),
+                    "current_prompt": prompt_used,
+                    "generation_mode": gen_mode,
+                    "expression_ref_paths": [str(p) for p in qa_expr_paths],
+                    "expression_sheet_path": str(qa_expr_sheet) if qa_expr_sheet else "",
+                    "natural_vivacity": qa_vivacity,
+                    "face_only": qa_face_only,
+                    "raw_video_path": str(raw_path),
+                    "cli_provider": cli_provider,
+                    "custom_args_template": custom_tpl,
+                    "on_event": _on_qa_evt,
+                },
+            )["qa"]
+        else:
+            qa_res = review_video_with_gemini(
+                cli_bin=cli_bin,
+                model=model,
+                ref_sheet_path=ref_sheet,
+                qa_sheet_path=qa_sheet,
+                face_model_path=face_path,
+                current_prompt=prompt_used,
+                generation_mode=gen_mode,
+                expression_ref_paths=qa_expr_paths,
+                expression_sheet_path=qa_expr_sheet,
+                natural_vivacity=qa_vivacity,
+                face_only=qa_face_only,
+                raw_video_path=raw_path,
+                cli_provider=cli_provider,
+                custom_args_template=custom_tpl,
+                on_event=_on_qa_evt,
+            )
 
         out = {
             "passed": bool(qa_res.get("passed")),
@@ -1334,38 +1442,91 @@ class WorkflowEngine:
         prefix = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(data.get("output_prefix") or "replica"))[:32] or "replica"
 
         ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        final_out = self.outputs_dir / f"{prefix}_{ts_tag}_iphone18pro.mp4"
-        self._append_log(
-            run_id,
-            node_id,
-            f"正在无损写入 iPhone 18 Pro 元数据 ({ios_version} / {aperture} / {shutter} / ISO {iso})...",
-        )
-        tags = inject_iphone18pro_metadata(
-            raw_path,
-            final_out,
-            ios_version=ios_version,
-            aperture=aperture,
-            shutter=shutter,
-            iso=iso,
-            focal_length=focal_length,
-            focal_35mm=focal_35mm,
-            exposure_bias=exposure_bias,
-            white_balance=white_balance,
-        )
+        use_iphone_plugin = (not self.plugins) or self.plugins.is_enabled("iphone_metadata_packager")
+        if use_iphone_plugin:
+            final_out = self.outputs_dir / f"{prefix}_{ts_tag}_iphone18pro.mp4"
+            self._append_log(
+                run_id,
+                node_id,
+                f"正在调用封装插件写入 iPhone 18 Pro 元数据 ({ios_version} / {aperture} / {shutter} / ISO {iso})...",
+            )
+            if self.plugins:
+                tags = self.plugins.invoke(
+                    "iphone_metadata_packager",
+                    {
+                        "in_path": str(raw_path),
+                        "out_path": str(final_out),
+                        "ios_version": ios_version,
+                        "aperture": aperture,
+                        "shutter": shutter,
+                        "iso": iso,
+                        "focal_length": focal_length,
+                        "focal_35mm": focal_35mm,
+                        "exposure_bias": exposure_bias,
+                        "white_balance": white_balance,
+                    },
+                )["tags"]
+            else:
+                tags = inject_iphone18pro_metadata(
+                    raw_path,
+                    final_out,
+                    ios_version=ios_version,
+                    aperture=aperture,
+                    shutter=shutter,
+                    iso=iso,
+                    focal_length=focal_length,
+                    focal_35mm=focal_35mm,
+                    exposure_bias=exposure_bias,
+                    white_balance=white_balance,
+                )
+        else:
+            final_out = self.outputs_dir / f"{prefix}_{ts_tag}_clean.mp4"
+            self.outputs_dir.mkdir(parents=True, exist_ok=True)
+            final_out.write_bytes(raw_path.read_bytes())
+            tags = {"mode": "clean_passthrough", "note": "iPhone 元数据封装插件已关闭，保留原始无损成片"}
+            self._append_log(run_id, node_id, "[视频插件] iPhone 元数据封装插件已关闭，直接无损归档纯净成片")
+
+        # 最后一步：调用可插拔 C2PA 清除插件，无损清除 JUMBF / UUID / XMP / AIGC 元数据及 SEI 溯源包并执行 0 残留验证
+        want_strip_c2pa = bool(data.get("strip_c2pa", True))
+        use_c2pa_plugin = want_strip_c2pa and ((not self.plugins) or self.plugins.is_enabled("c2pa_metadata_stripper"))
+        c2pa_report: dict | None = None
+        if use_c2pa_plugin:
+            self._append_log(run_id, node_id, "[最后一步 · 清除 C2PA] 正在无损清除 MP4 中 C2PA/JUMBF/XMP/SEI 溯源凭证...")
+            if self.plugins:
+                c2pa_report = self.plugins.invoke(
+                    "c2pa_metadata_stripper",
+                    {
+                        "in_path": str(final_out),
+                        "out_path": str(final_out),
+                        "preserve_clean_apple_tags": use_iphone_plugin,
+                    },
+                )
+            else:
+                c2pa_report = strip_c2pa_from_mp4(
+                    final_out,
+                    final_out,
+                    preserve_clean_apple_tags=use_iphone_plugin,
+                )
+            self._append_log(run_id, node_id, f"[C2PA 清除完成] {c2pa_report.get('summary_zh', '0 残留验证通过')}", level="success")
+        else:
+            self._append_log(run_id, node_id, "[提示] C2PA 清除步骤已关闭，跳过清除", level="warn")
+
         qa_model = ver.get("model") or "local-cli"
+        c2pa_note = " | C2PA已清除(0残留)" if (c2pa_report and (c2pa_report.get("after") or {}).get("clean")) else ""
         rec = register_asset(
             self.outputs_dir,
             final_out,
             role="output",
             outfit=str(qa_in.get("outfit_label") or "Muse 成品"),
             source_ref=str(qa_in.get("title") or ""),
-            notes=f"人模:{qa_in.get('character_name', '-')} | 本地模型({qa_model}) QA 6/6 PASS 自动封装",
+            notes=f"人模:{qa_in.get('character_name', '-')} | 本地模型({qa_model}) QA 6/6 PASS 自动封装{c2pa_note}",
         )
         final_url = self.path_to_web_url(str(final_out))
         self._append_log(run_id, node_id, f"已入库成品 {rec['id']}: {final_out.name}", level="success")
         return {
             "asset": rec,
             "tags": tags,
+            "c2pa_report": c2pa_report,
             "final_video": str(final_out),
             "final_video_url": final_url,
             "qa_verification": ver,

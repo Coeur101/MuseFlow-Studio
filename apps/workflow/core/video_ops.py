@@ -7,12 +7,47 @@ import datetime
 import json
 import math
 import re
+import struct
 import subprocess
 from pathlib import Path
 
 ASSET_INDEX_NAME = "asset_index.json"
 ASSET_DOC_NAME = "ASSETS.md"
 MAX_DIRECT_VIDEO_BYTES = 1_500_000
+
+# ISO-BMFF C2PA / Content Credentials / XMP 官方 UUID 与盒类型常量
+C2PA_JUMBF_UUID = bytes.fromhex("d8fec3d61b0e483c92975828877ec481")
+XMP_PACKET_UUID = bytes.fromhex("be7acfcb97a942e89c71999491e3afac")
+C2PA_BOX_TYPES = {b"jumb", b"c2pa", b"c2ma", b"c2cs", b"c2cl", b"c2as", b"c2sh", b"c2bh"}
+BMFF_CONTAINER_BOXES = {b"moov", b"udta", b"trak", b"mdia", b"minf", b"stbl", b"dinf", b"edts", b"mvex"}
+AIGC_TAG_KEYWORDS = (
+    "c2pa",
+    "jumbf",
+    "contentcredentials",
+    "content_credentials",
+    "digitalsourcetype",
+    "trainedalgorithmicmedia",
+    "aigc",
+    "ai_generated",
+    "ai-generated",
+    "seedance",
+    "jimeng",
+    "capcut",
+    "bytedance",
+    "muse",
+    "sora",
+    "kling",
+    "runway",
+    "hailuo",
+    "vidu",
+    "wanx",
+)
+CLEAN_APPLE_PRESERVE_KEYS = {
+    "creation_time",
+    "make",
+    "model",
+    "comment",
+}
 
 
 def probe_video(video_path: Path) -> dict:
@@ -170,8 +205,12 @@ def inject_iphone18pro_metadata(
         "-i",
         str(in_path),
         "-map",
-        "0",
+        "0:v:0",
+        "-map",
+        "0:a?",
         "-map_metadata",
+        "-1",
+        "-map_chapters",
         "-1",
         "-fflags",
         "+bitexact",
@@ -206,6 +245,230 @@ def inject_iphone18pro_metadata(
     if missing:
         raise RuntimeError(f"元数据回读校验失败，缺失字段: {missing}")
     return tags
+
+
+def _scan_bmff_boxes(fh, start: int, end: int, *, depth: int, c2pa_boxes: list[str], xmp_boxes: list[str]) -> None:
+    """递归解析 MP4 ISO-BMFF 盒结构（跳过 mdat 媒体帧），检测 C2PA JUMBF / UUID / XMP 盒。"""
+    if depth > 6:
+        return
+    pos = start
+    while pos + 8 <= end:
+        fh.seek(pos)
+        hdr = fh.read(8)
+        if len(hdr) < 8:
+            break
+        size, btype = struct.unpack(">I4s", hdr)
+        hdr_len = 8
+        if size == 1:
+            ext = fh.read(8)
+            if len(ext) < 8:
+                break
+            size = struct.unpack(">Q", ext)[0]
+            hdr_len = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr_len or pos + size > end:
+            break
+
+        payload_start = pos + hdr_len
+        payload_end = pos + size
+
+        if btype == b"uuid" and payload_end - payload_start >= 16:
+            fh.seek(payload_start)
+            u = fh.read(16)
+            if u == C2PA_JUMBF_UUID:
+                c2pa_boxes.append(f"uuid(c2pa-jumbf)@{pos}")
+            elif u == XMP_PACKET_UUID:
+                xmp_boxes.append(f"uuid(xmp)@{pos}")
+            else:
+                # 检查自定义 uuid 盒前 4KB 是否包含 c2pa/jumbf 标记
+                sample = fh.read(min(4096, payload_end - payload_start - 16)).lower()
+                if b"c2pa" in sample or b"jumb" in sample or b"contentcredentials" in sample:
+                    c2pa_boxes.append(f"uuid(custom-c2pa)@{pos}")
+        elif btype in C2PA_BOX_TYPES:
+            c2pa_boxes.append(f"{btype.decode('latin1', errors='replace')}@{pos}")
+        elif btype == b"meta":
+            # FullBox: 4 bytes version+flags before nested boxes (unless QuickTime meta without flags)
+            fh.seek(payload_start)
+            peek = fh.read(12)
+            inner_start = payload_start + 4 if len(peek) >= 12 and peek[8:12] in (b"hdlr", b"keys", b"ilst", b"xml ", b"iinf", b"jumb", b"uuid") else payload_start
+            _scan_bmff_boxes(fh, inner_start, payload_end, depth=depth + 1, c2pa_boxes=c2pa_boxes, xmp_boxes=xmp_boxes)
+        elif btype in BMFF_CONTAINER_BOXES:
+            _scan_bmff_boxes(fh, payload_start, payload_end, depth=depth + 1, c2pa_boxes=c2pa_boxes, xmp_boxes=xmp_boxes)
+
+        pos = payload_end
+
+
+def audit_mp4_c2pa(video_path: Path) -> dict:
+    """对 MP4 执行二进制 ISO-BMFF 盒扫描 + ffprobe 标签/流审计，检测是否残留 C2PA / XMP / AIGC 溯源信息。"""
+    p = Path(video_path)
+    if not p.exists():
+        raise FileNotFoundError(f"视频文件不存在：{p}")
+
+    c2pa_boxes: list[str] = []
+    xmp_boxes: list[str] = []
+    file_size = p.stat().st_size
+    with p.open("rb") as fh:
+        _scan_bmff_boxes(fh, 0, file_size, depth=0, c2pa_boxes=c2pa_boxes, xmp_boxes=xmp_boxes)
+
+    aigc_tags: list[str] = []
+    data_streams: list[str] = []
+    codec_name = ""
+    try:
+        info = probe_video(p)
+        fmt_tags = (info.get("format") or {}).get("tags") or {}
+        for k, v in fmt_tags.items():
+            blob = f"{k}={v}".lower()
+            if any(kw in blob for kw in AIGC_TAG_KEYWORDS):
+                aigc_tags.append(f"format:{k}")
+        for idx, st in enumerate(info.get("streams") or []):
+            ctype = str(st.get("codec_type") or "")
+            if ctype == "video" and not codec_name:
+                codec_name = str(st.get("codec_name") or "").lower()
+            if ctype not in ("video", "audio"):
+                data_streams.append(f"stream#{idx}:{ctype}({st.get('codec_tag_string') or st.get('codec_name') or 'unknown'})")
+            for k, v in (st.get("tags") or {}).items():
+                blob = f"{k}={v}".lower()
+                if any(kw in blob for kw in AIGC_TAG_KEYWORDS):
+                    aigc_tags.append(f"stream#{idx}:{k}")
+    except Exception:  # noqa: BLE001
+        pass
+
+    clean = not (c2pa_boxes or xmp_boxes or aigc_tags or data_streams)
+    issues = []
+    if c2pa_boxes:
+        issues.append(f"C2PA/JUMBF 盒 {len(c2pa_boxes)} 个")
+    if xmp_boxes:
+        issues.append(f"XMP 盒 {len(xmp_boxes)} 个")
+    if aigc_tags:
+        issues.append(f"AI/C2PA 标签 {len(aigc_tags)} 项")
+    if data_streams:
+        issues.append(f"附加数据轨 {len(data_streams)} 条")
+    summary_zh = "未检出 C2PA / XMP / AIGC 溯源凭证（纯净）" if clean else "检出残留：" + "、".join(issues)
+    return {
+        "clean": clean,
+        "c2pa_boxes": c2pa_boxes,
+        "xmp_boxes": xmp_boxes,
+        "aigc_tags": aigc_tags,
+        "data_streams": data_streams,
+        "codec_name": codec_name,
+        "summary_zh": summary_zh,
+    }
+
+
+def strip_c2pa_from_mp4(
+    in_path: Path,
+    out_path: Path,
+    *,
+    strip_sei: bool = True,
+    preserve_clean_apple_tags: bool = True,
+    verify: bool = True,
+) -> dict:
+    """最后一步彻底清除 MP4 中的 C2PA (JUMBF/UUID)、XMP、非音视频数据轨、AIGC 元数据及 H.264/HEVC SEI 溯源 NAL。
+
+    - 全程无损流拷贝（不重编码画质，耗时 < 0.3s）；
+    - 若 preserve_clean_apple_tags=True，自动保留已注入的纯净 Apple iPhone 18 Pro 拍摄元数据；
+    - 支持原地安全覆写（in_path == out_path）；
+    - 完成后立即执行二进制盒 + ffprobe 回读验证，确认 C2PA 归零。
+    """
+    src = Path(in_path)
+    dst = Path(out_path)
+    if not src.exists():
+        raise FileNotFoundError(f"待清除 C2PA 的视频不存在：{src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    before = audit_mp4_c2pa(src)
+    codec = (before.get("codec_name") or "").lower()
+
+    # 提取需要保留的纯净 Apple QuickTime / iPhone 相机元数据（严格排除任何含 C2PA/AIGC 关键词的键）
+    kept_tags: list[tuple[str, str]] = []
+    if preserve_clean_apple_tags:
+        try:
+            fmt_tags = (probe_video(src).get("format") or {}).get("tags") or {}
+            for k, v in fmt_tags.items():
+                kl = str(k).lower()
+                vl = str(v).lower()
+                if any(kw in kl or kw in vl for kw in AIGC_TAG_KEYWORDS):
+                    continue
+                if kl.startswith("com.apple.quicktime.") or kl in CLEAN_APPLE_PRESERVE_KEYS:
+                    kept_tags.append((str(k), str(v)))
+        except Exception:  # noqa: BLE001
+            pass
+
+    tmp_out = dst.parent / f".{dst.stem}_noc2pa_{datetime.datetime.now().strftime('%H%M%S%f')}.mp4"
+
+    def _build_cmd(with_sei_filter: bool) -> list[str]:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(src),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-fflags",
+            "+bitexact",
+            "-flags:v",
+            "+bitexact",
+            "-flags:a",
+            "+bitexact",
+            "-c",
+            "copy",
+        ]
+        if with_sei_filter:
+            if codec in ("h264", "avc"):
+                cmd.extend(["-bsf:v", "filter_units=remove_types=6"])
+            elif codec in ("hevc", "h265"):
+                cmd.extend(["-bsf:v", "filter_units=remove_types=39|40"])
+        cmd.extend(["-movflags", "use_metadata_tags+faststart"])
+        if kept_tags:
+            cmd.extend(["-metadata:s:v:0", "handler_name=Core Media Video"])
+            cmd.extend(["-metadata:s:a:0", "handler_name=Core Media Audio"])
+            for k, v in kept_tags:
+                cmd.extend(["-metadata", f"{k}={v}"])
+        cmd.append(str(tmp_out))
+        return cmd
+
+    sei_stripped = False
+    try:
+        want_sei = bool(strip_sei and codec in ("h264", "avc", "hevc", "h265"))
+        if want_sei:
+            r = subprocess.run(_build_cmd(True), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if r.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 1000:
+                sei_stripped = True
+            else:
+                tmp_out.unlink(missing_ok=True)
+                subprocess.run(_build_cmd(False), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        else:
+            subprocess.run(_build_cmd(False), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        tmp_out.replace(dst)
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+
+    after = audit_mp4_c2pa(dst)
+    if verify and not after["clean"]:
+        raise RuntimeError(f"C2PA 清除回读校验未完全归零：{after['summary_zh']}")
+
+    return {
+        "ok": True,
+        "out_path": str(dst),
+        "before": before,
+        "after": after,
+        "sei_stripped": sei_stripped,
+        "preserved_apple_tags": len(kept_tags),
+        "summary_zh": (
+            f"已清除 C2PA/JUMBF/XMP"
+            + (" 及视频流 SEI 溯源包" if sei_stripped else "")
+            + (f"（保留 {len(kept_tags)} 项 iPhone 18 Pro 拍摄参数）" if kept_tags else "")
+            + " · 回读验证 0 残留"
+        ),
+    }
 
 
 def load_asset_index(outputs_dir: Path) -> dict:

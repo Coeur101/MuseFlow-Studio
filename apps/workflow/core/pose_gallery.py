@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""anhao/ai-pose-gallery-zh 中文服装、姿势与原创角色卡本地索引与缓存引擎（默认严格 SFW 过滤）。"""
+"""anhao/ai-pose-gallery-zh 中文服装与姿势参考图库本地索引与缓存引擎（默认严格 SFW 过滤，不含预设角色卡）。"""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pathlib import Path
 REMOTE_CDN_BASE = "https://ai-pose-gallery.anhao.app"
 REMOTE_RAW_BASE = "https://raw.githubusercontent.com/anhao/ai-pose-gallery-zh/main"
 
-# 严格 SFW 白名单/黑名单（屏蔽成人向与敏感内衣/亲密姿势，保证平台合规与 Muse 审核安全）
+# 严格 SFW 过滤（屏蔽成人向与敏感内衣/亲密姿势，保证平台合规与 Muse 审核安全）
 NSFW_COSTUME_CATS = {"内衣・睡衣", "性感穿搭", "泳装・度假"}
 NSFW_POSE_SYSTEMS = {"全身单人・性感系", "双人缠绵"}
 NSFW_POSE_CATS = {
@@ -28,13 +28,11 @@ NSFW_POSE_CATS = {
     "背向坐位",
     "贴身",
 }
-NSFW_CHAR_CATS = {"泳装度假", "纯欲辣妹"}
 
 CATALOG_FILES = (
     "costume-zh.json",
     "costume-shisei-zh.json",
     "pose-zh.json",
-    "character-zh.json",
 )
 
 
@@ -198,44 +196,9 @@ class PoseGalleryStore:
                     }
                 )
 
-            # 4. 原创三视图角色设定卡 (character-zh.json，仅写实 SFW 分类)
-            characters: list[dict] = []
-            for raw in self._load_catalog_json("character-zh.json"):
-                cat = str(raw.get("分类") or "").strip()
-                style = str(raw.get("画风") or "").strip()
-                gender = str(raw.get("性别") or "").strip()
-                if cat in NSFW_CHAR_CATS or gender == "男":
-                    continue
-                cid = str(raw.get("id") or "")
-                thumb = str(raw.get("缩略图") or "")
-                img = str(raw.get("原图") or thumb)
-                if not cid or not thumb:
-                    continue
-                title = str(raw.get("标题") or raw.get("姓名") or cid)
-                outfit_sum = str(raw.get("穿搭摘要") or "")
-                hair = str(raw.get("发型") or "")
-                tags = [str(x) for x in (raw.get("标签") or []) if str(x).strip()]
-                characters.append(
-                    {
-                        "id": f"character:{cid}",
-                        "raw_id": cid,
-                        "kind": "character",
-                        "title": f"{raw.get('姓名', '')} · {title}".strip(" ·"),
-                        "category": cat or "日韩日常",
-                        "style": style or "写实",
-                        "tags": ([style] + tags)[:8],
-                        "prompt_hint": f"{outfit_sum} ({hair})".strip(),
-                        "summary_zh": outfit_sum or title,
-                        "thumb_rel": thumb,
-                        "img_rel": img,
-                        "search_text": f"{cid} {raw.get('姓名','')} {cat} {style} {title} {outfit_sum} {hair} {' '.join(tags)}".lower(),
-                    }
-                )
-
             self._items_by_kind = {
                 "costume": costumes,
                 "pose": poses,
-                "character": characters,
             }
             self._item_index = {}
             for arr in self._items_by_kind.values():
@@ -263,7 +226,6 @@ class PoseGalleryStore:
         return {
             "costume": len(by_kind.get("costume") or []),
             "pose": len(by_kind.get("pose") or []),
-            "character": len(by_kind.get("character") or []),
             "local_repo_enabled": bool(self.local_repo_dir and self.local_repo_dir.exists()),
         }
 
@@ -277,7 +239,7 @@ class PoseGalleryStore:
         page_size: int = 24,
     ) -> dict:
         by_kind = self._ensure_loaded()
-        k = kind if kind in ("costume", "pose", "character") else "costume"
+        k = kind if kind in ("costume", "pose") else "costume"
         source = by_kind.get(k) or []
 
         cat_counts: dict[str, int] = {}
@@ -328,8 +290,6 @@ class PoseGalleryStore:
                 filtered,
                 key=lambda x: (0 if x.get("angle") == "正面" else 1 if x.get("angle") == "斜前" else 2),
             )
-        elif k == "character":
-            filtered = sorted(filtered, key=lambda x: (0 if x.get("style") == "写实" else 1))
 
         total = len(filtered)
         page = max(1, int(page or 1))

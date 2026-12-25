@@ -723,6 +723,7 @@ def build_builtin_workflows() -> list[dict]:
                 "focal_35mm": "24 mm",
                 "exposure_bias": "0.0 EV",
                 "white_balance": "Auto",
+                "strip_c2pa": True,
                 "output_prefix": "replica",
             },
         },
