@@ -139,6 +139,7 @@ export function AutoStudioView({
   const [messages, setMessages] = useState<DirectorMessage[]>([])
   const [chatInput, setChatInput] = useState('')
   const [autoLaunch, setAutoLaunch] = useState(false)
+  const [useCli, setUseCli] = useState(true)
   const [sendingChat, setSendingChat] = useState(false)
   const [galleryStats, setGalleryStats] = useState<{ costume: number; pose: number } | null>(null)
   const [previewCandOpen, setPreviewCandOpen] = useState(false)
@@ -314,6 +315,7 @@ export function AutoStudioView({
         video_model: videoModel,
         video_resolution: resolution,
         auto_launch: autoLaunch,
+        use_cli: useCli,
       })
       setMessages((prev) => [...prev, res.user_message, res.assistant_message])
       if (res.workflow) {
@@ -793,6 +795,26 @@ export function AutoStudioView({
                           : 'bg-background border border-border text-foreground space-y-2.5'
                       }`}
                     >
+                      {m.role === 'assistant' && (
+                        <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                          {m.ai_picked ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 font-medium">
+                              <Sparkles className="size-2.5" />
+                              本地 AI 拆解精选{m.cli_used ? ` · ${m.cli_used}` : ''}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-muted text-muted-foreground border border-border">
+                              本地快速推荐{m.cli_error ? '（CLI 回退）' : ''}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {m.role === 'assistant' && m.video_breakdown_zh && (
+                        <div className="rounded-xl bg-info/8 border border-info/25 px-2.5 py-2 text-[11px] text-foreground/90 leading-relaxed">
+                          <span className="font-semibold text-info">素材拆解与搭配理由：</span>
+                          {m.video_breakdown_zh}
+                        </div>
+                      )}
                       <div className="whitespace-pre-wrap break-words">{m.text}</div>
 
                       {/* AI Created Workflow Blueprint Card (Step 1: Workflow Created -> Step 2: One-Click Run) */}
@@ -989,15 +1011,25 @@ export function AutoStudioView({
 
             {/* Chat Composer */}
             <div className="p-3 border-t border-border bg-card space-y-2">
-              <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                <label className="flex items-center gap-1.5 cursor-pointer select-none" title="默认关闭：AI 先建工作流并展示绑定素材与节点，由你确认后再点「一键跑通」">
-                  <input
-                    type="checkbox"
-                    checked={autoLaunch}
-                    onChange={(e) => setAutoLaunch(e.target.checked)}
-                  />
-                  <span>对话后直接开跑（默认先建流确认）</span>
-                </label>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground flex-wrap">
+                <div className="flex items-center gap-3 flex-wrap">
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none" title="默认开启：调用当前选中的本地 Agent CLI 读取素材视频拆解与 2fps 拼图，结合软参考规则智能挑选服装、姿势与自然动作">
+                    <input
+                      type="checkbox"
+                      checked={useCli}
+                      onChange={(e) => setUseCli(e.target.checked)}
+                    />
+                    <span>本地 Agent 拆解选品</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none" title="默认关闭：AI 先建工作流并展示绑定素材与节点，由你确认后再点「一键跑通」">
+                    <input
+                      type="checkbox"
+                      checked={autoLaunch}
+                      onChange={(e) => setAutoLaunch(e.target.checked)}
+                    />
+                    <span>对话后直接开跑</span>
+                  </label>
+                </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -1021,6 +1053,12 @@ export function AutoStudioView({
                   )}
                 </div>
               </div>
+              {sendingChat && useCli && (
+                <div className="flex items-center gap-1.5 text-[11px] text-info">
+                  <Loader2 className="size-3 animate-spin shrink-0" />
+                  <span>正在调用本地 {activeAgent || 'Agent'} 拆解素材视频并挑选参考搭配，请稍候...</span>
+                </div>
+              )}
 
               <div className="flex items-end gap-2">
                 <textarea

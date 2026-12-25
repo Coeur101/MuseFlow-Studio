@@ -1,5 +1,6 @@
 """所有生成请求使用本地替身。浏览器测试拦截整个网络，不使用真实账号。"""
 import asyncio
+import json
 import time
 import base64
 import os
@@ -226,6 +227,7 @@ class VideoTests(unittest.TestCase):
                 "character_id": "char_1",
                 "video_model": OMNI,
                 "video_resolution": "360p",
+                "use_cli": False,
             })
             # 默认先创建工作流供确认，不直接启动视频生成
             self.assertIsNone(res["batch"])
@@ -349,7 +351,7 @@ class VideoTests(unittest.TestCase):
                     for i in range(16)
                 ],
             }
-            pose_gallery._by_id = {
+            pose_gallery._item_index = {
                 it["id"]: it for arr in pose_gallery._items_by_kind.values() for it in arr
             }
             motions = ExpressionMotionStore(d, lambda p: p)
@@ -374,8 +376,8 @@ class VideoTests(unittest.TestCase):
                 load_settings_fn=lambda: {"gemini_cli_bin": "agy", "gemini_model": ""},
                 expression_motions=motions,
             )
-            r1 = director.chat({"message": "按甜妹居家手势舞做同类二创，抽 2 张", "character_id": "char_1"})
-            r2 = director.chat({"message": "按甜妹居家手势舞做同类二创，抽 2 张", "character_id": "char_1"})
+            r1 = director.chat({"message": "按甜妹居家手势舞做同类二创，抽 2 张", "character_id": "char_1", "use_cli": False})
+            r2 = director.chat({"message": "按甜妹居家手势舞做同类二创，抽 2 张", "character_id": "char_1", "use_cli": False})
             c1 = [x["id"] for x in r1["recommended_costumes"]]
             c2 = [x["id"] for x in r2["recommended_costumes"]]
             p1 = [x["id"] for x in r1["recommended_poses"]]
@@ -387,6 +389,118 @@ class VideoTests(unittest.TestCase):
             self.assertNotEqual(set(c1), set(c2))
             self.assertNotEqual(set(p1), set(p2))
             self.assertNotEqual(m1, m2)
+
+    def test_director_chat_uses_local_cli_with_video_breakdown_to_pick_refs(self):
+        from core import chat_director
+        from core.preset_store import PresetStore
+        from core.pose_gallery import PoseGalleryStore
+        from core.expression_motion_store import ExpressionMotionStore
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
+            d = Path(root)
+            face = d / "face.jpg"
+            sheet = d / "ref_sheet.jpg"
+            face.write_bytes(b"\xff\xd8\xff\xe0face")
+            sheet.write_bytes(b"\xff\xd8\xff\xe0sheet")
+            chars = [{"id": "char_1", "name": "测试人模", "path": str(face), "preview_url": "/face.jpg", "expression_tiles": []}]
+            cand = {
+                "id": "cand_demo",
+                "title": "圣诞树前居家手势舞变装",
+                "status": "ready",
+                "duration": 10,
+                "sheet_path": str(sheet),
+                "breakdown": {
+                    "analysis": {
+                        "camera_cinematography": {"camera_angles": "正面平视居家三脚架固定机位"},
+                        "hook_and_pacing": "前2秒微笑眨眼加手势律动留人",
+                    }
+                },
+            }
+            presets = PresetStore(d)
+            pose_gallery = PoseGalleryStore(d)
+            pose_gallery._loaded = True
+            pose_gallery._items_by_kind = {
+                "costume": [
+                    {
+                        "id": f"cos_{i}", "kind": "costume", "title": f"甜美居家针织 {i}",
+                        "category": f"风格{i % 4}", "style": "写实", "tags": ["甜妹", "针织"],
+                        "prompt_hint": f"knit {i}", "summary_zh": f"针织 {i}",
+                        "thumb_rel": f"t_{i}.jpg", "img_rel": f"i_{i}.jpg",
+                        "search_text": f"cos_{i} 甜妹 针织 居家 风格{i % 4}",
+                    }
+                    for i in range(12)
+                ],
+                "pose": [
+                    {
+                        "id": f"pose_{i}", "kind": "pose", "title": f"正面自然手势姿态 {i}",
+                        "category": f"姿势{i % 4}", "angle": "正面", "tags": ["正面", "自然"],
+                        "prompt_hint": f"pose {i}", "summary_zh": f"正面姿态 {i}",
+                        "thumb_rel": f"pt_{i}.jpg", "img_rel": f"pi_{i}.jpg",
+                        "search_text": f"pose_{i} 正面 自然 手势 姿势{i % 4}",
+                    }
+                    for i in range(12)
+                ],
+            }
+            pose_gallery._item_index = {it["id"]: it for arr in pose_gallery._items_by_kind.values() for it in arr}
+            motions = ExpressionMotionStore(d, lambda p: p)
+            all_motion_ids = [m["id"] for m in motions.list_items()]
+            picked_m = all_motion_ids[4:7]
+
+            gacha = GachaBatchEngine(
+                data_dir=d,
+                outputs_dir=d / "outputs",
+                presets=presets,
+                pose_gallery=pose_gallery,
+                expression_motions=motions,
+                get_workflow_engine_fn=lambda: Mock(),
+                list_characters_fn=lambda: chars,
+                load_state_fn=lambda: {"candidates": [cand]},
+                load_settings_fn=lambda: {"gemini_cli_bin": "agy", "gemini_model": "gemini-4-neon-medium"},
+                path_to_web_url_fn=lambda p: p,
+            )
+            director = chat_director.WorkflowChatDirector(
+                data_dir=d,
+                pose_gallery=pose_gallery,
+                get_gacha_engine_fn=lambda: gacha,
+                list_characters_fn=lambda: chars,
+                load_state_fn=lambda: {"candidates": [cand]},
+                load_settings_fn=lambda: {"gemini_cli_bin": "agy", "gemini_model": "gemini-4-neon-medium"},
+                expression_motions=motions,
+            )
+            captured = {}
+            def fake_cli(**kwargs):
+                captured.update(kwargs)
+                return json.dumps({
+                    "reply_zh": "已拆解素材视频并挑选最搭的居家针织穿搭与自然手势动作。",
+                    "video_breakdown_zh": "原片采用正面固定平视机位，前2秒自然微笑眨眼留人，适合轻松居家风格二创。",
+                    "mode": "similar_type",
+                    "face_only": False,
+                    "count": 2,
+                    "duration": 10,
+                    "vivacity_level": "natural",
+                    "idea_zh": "居家暖光甜美针织手势舞同类二创",
+                    "picked_costume_ids": ["cos_9", "cos_7", "cos_5"],
+                    "picked_pose_ids": ["pose_10", "pose_8", "pose_6"],
+                    "picked_motion_ids": picked_m,
+                    "should_launch": False,
+                }, ensure_ascii=False), {"cli_kind": "codex"}
+
+            with patch.object(chat_director, "_run_cli_headless", side_effect=fake_cli):
+                res = director.chat({
+                    "message": "结合这条素材做一条松弛自然的同类二创",
+                    "character_id": "char_1",
+                    "candidate_id": "cand_demo",
+                    "cli_provider": "codex",
+                })
+            self.assertTrue(res["ai_picked"])
+            self.assertEqual(res["cli_used"], "codex")
+            self.assertEqual(captured["cli_bin"], "codex")
+            self.assertIn("正面平视居家三脚架固定机位", captured["prompt_text"])
+            self.assertIn("ref_sheet.jpg", captured["prompt_text"])
+            self.assertEqual([x["id"] for x in res["recommended_costumes"][:3]], ["cos_9", "cos_7", "cos_5"])
+            self.assertEqual([x["id"] for x in res["recommended_poses"][:3]], ["pose_10", "pose_8", "pose_6"])
+            self.assertEqual(res["plan"]["motion_ids"], picked_m)
+            self.assertIn("正面固定平视机位", res["assistant_message"]["video_breakdown_zh"])
+
 
 
 

@@ -6,6 +6,8 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import shutil
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -13,7 +15,7 @@ from typing import Callable
 
 from .douyin_parser import extract_douyin_links
 from .gacha_engine import GachaBatchEngine, _summarize_workflow_nodes
-from .gemini_cli import _extract_json_block, _run_cli_headless
+from .gemini_cli import _extract_json_block, _run_cli_headless, detect_cli_kind
 from .muse_client import OMNI
 from .pose_gallery import PoseGalleryStore
 from .preset_store import PresetStore
@@ -21,7 +23,8 @@ from .preset_store import PresetStore
 DIRECTOR_PLAN_SCHEMA = {
     "type": "object",
     "properties": {
-        "reply_zh": {"type": "string", "description": "给用户的自然、简明中文回复，说明已理解需求、推荐的服装/姿势及工作流编排结果"},
+        "reply_zh": {"type": "string", "description": "给用户的自然、简明中文回复，说明已结合素材拆解理解需求、推荐的服装/姿势/动作理由及工作流编排结果"},
+        "video_breakdown_zh": {"type": "string", "description": "基于素材视频拆解（机位、节奏、氛围、爆点）给出的简明中文拆解与二创搭配理由"},
         "mode": {"type": "string", "enum": ["exact_replica", "similar_type"]},
         "face_only": {"type": "boolean"},
         "count": {"type": "integer"},
@@ -30,6 +33,7 @@ DIRECTOR_PLAN_SCHEMA = {
         "idea_zh": {"type": "string", "description": "整理后的中文创意与动作节奏方向"},
         "picked_costume_ids": {"type": "array", "items": {"type": "string"}},
         "picked_pose_ids": {"type": "array", "items": {"type": "string"}},
+        "picked_motion_ids": {"type": "array", "items": {"type": "string"}},
         "should_launch": {"type": "boolean"},
     },
     "required": ["reply_zh", "mode", "face_only", "count", "idea_zh", "should_launch"],
@@ -236,7 +240,7 @@ class WorkflowChatDirector:
         ready_cands = [c for c in st.get("candidates", []) if c.get("status") == "ready"]
         preferred_cand_id = str(body.get("candidate_id") or "").strip()
         auto_launch = bool(body.get("auto_launch", False))
-        use_cli = bool(body.get("use_cli", False))
+        use_cli = bool(body.get("use_cli", True))
         dry_run = bool(body.get("dry_run", False))
         prompt_engine = str(body.get("prompt_engine") or "cli").strip().lower()
         cli_provider = str(body.get("cli_provider") or "").strip().lower()
@@ -274,13 +278,15 @@ class WorkflowChatDirector:
                 if mid:
                     recent_motion_ids.add(str(mid))
 
-        # 从 ai-pose-gallery-zh 本地索引中实时检索并多样化采样最匹配的服装 & 姿势卡片供用户参考挑选
-        rec_costumes = self.pose_gallery.recommend_for_text(
-            message, kind="costume", limit=6, exclude_ids=recent_costume_ids
+        # 从 ai-pose-gallery-zh 本地索引中先拉取宽候选池（24 条）供本地 Agent AI 精选；若未开 CLI 则直接取多样化前 6 条
+        costume_pool = self.pose_gallery.recommend_for_text(
+            message, kind="costume", limit=24 if use_cli else 6, exclude_ids=recent_costume_ids
         )
-        rec_poses = self.pose_gallery.recommend_for_text(
-            message, kind="pose", limit=6, exclude_ids=recent_pose_ids
+        pose_pool = self.pose_gallery.recommend_for_text(
+            message, kind="pose", limit=24 if use_cli else 6, exclude_ids=recent_pose_ids
         )
+        rec_costumes = costume_pool[:6]
+        rec_poses = pose_pool[:6]
 
         plan = self._heuristic_plan(
             message=message,
@@ -294,32 +300,102 @@ class WorkflowChatDirector:
             auto_launch=auto_launch,
         )
 
-        # 可选调用本地 agy CLI 对话式精炼计划（快速失败回退到启发式，保证零卡顿）
+        selected_cand = next(
+            (c for c in ready_cands if c.get("id") == (plan.get("candidate_id") or preferred_cand_id)),
+            None,
+        )
+        all_motions = self.expression_motions.list_items() if self.expression_motions else []
+        ai_picked = False
+        cli_used = ""
+        cli_error = ""
+        video_breakdown_zh = ""
+        ai_chosen_motions: list[dict] = []
+
+        # 默认调用用户选中的本地 CLI Agent（AGY / Claude / Codex / Gemini），结合素材视频拆解与 2fps 拼图进行合理推荐与二创编排
         if use_cli:
             try:
                 settings = self.load_settings()
-                cos_brief = "\n".join(f"- {c['id']}: {c['title']} ({c['category']})" for c in rec_costumes)
-                pose_brief = "\n".join(f"- {p['id']}: {p['title']} ({p['category']})" for p in rec_poses)
-                cli_prompt = (
-                    "你是 MuseFlow 本地视频工作台的 AI 导演助手。请根据用户需求输出 JSON 编排方案（不要修改任何文件）。\n"
-                    f"用户说：{message}\n"
-                    f"当前人模：{char['name']}（已有 {len(char.get('expression_tiles') or [])} 格表情细节包）\n"
-                    f"可选服装参考图：\n{cos_brief}\n"
-                    f"可选姿势参考图：\n{pose_brief}\n"
-                    "规则：用户说复刻/换脸时 mode=exact_replica 且默认 face_only=true；用户说同类二创/穿搭/姿势/原创时 mode=similar_type 且 face_only=false。"
-                    "从上面候选列表中挑选最匹配的 picked_costume_ids 和 picked_pose_ids（各 1-2 个）。只输出合法 JSON。"
+                cli_bin = (
+                    cli_provider
+                    if cli_provider in ("agy", "claude", "codex", "gemini")
+                    else (settings.get("gemini_cli_bin") or "agy")
                 )
-                raw_reply, _ = _run_cli_headless(
-                    cli_bin=settings["gemini_cli_bin"],
-                    model=settings["gemini_model"],
-                    prompt_text=cli_prompt,
-                    work_dir=Path.cwd(),
-                    schema=DIRECTOR_PLAN_SCHEMA,
-                    timeout=35,
+                cli_kind = detect_cli_kind(cli_bin)
+                cli_model = (settings.get("gemini_model") or "") if cli_kind == "agy" else ""
+
+                cos_brief = "\n".join(
+                    f"- {c['id']}: {c['title']} | 分类={c.get('category', '')} | 摘要={str(c.get('summary_zh') or '')[:40]}"
+                    for c in costume_pool
                 )
+                pose_brief = "\n".join(
+                    f"- {p['id']}: {p['title']} | 分类={p.get('category', '')} | 视角={p.get('angle', '')}"
+                    for p in pose_pool
+                )
+                motion_brief = "\n".join(
+                    f"- {m['id']}: {m['name']} | 分类={m.get('category', '')} | 节奏={str(m.get('beat_arc_zh') or '')[:44]}"
+                    + (" [最近推过尽量轮换]" if m["id"] in recent_motion_ids else "")
+                    for m in all_motions[:30]
+                )
+
+                source_lines: list[str] = []
+                if selected_cand:
+                    source_lines.append(
+                        f"已选素材视频：《{selected_cand.get('title') or ''}》"
+                        f"（时长={selected_cand.get('duration') or 10}s，分辨率={selected_cand.get('resolution') or '未知'}）"
+                    )
+                    bd = selected_cand.get("breakdown") if isinstance(selected_cand.get("breakdown"), dict) else {}
+                    analysis_obj = bd.get("analysis")
+                    if analysis_obj:
+                        source_lines.append(
+                            "该素材视频已有深度拆解报告：\n"
+                            + json.dumps(analysis_obj, ensure_ascii=False)[:2200]
+                        )
+                    elif bd.get("markdown_report"):
+                        source_lines.append("该素材视频已有拆解摘要：\n" + str(bd["markdown_report"])[:1600])
+
+                with tempfile.TemporaryDirectory(prefix="mf_director_", ignore_cleanup_errors=True) as tmp_dir:
+                    work_dir = Path(tmp_dir)
+                    sheet_note = ""
+                    raw_sheet = str((selected_cand or {}).get("sheet_path") or "").strip()
+                    if raw_sheet and Path(raw_sheet).is_file():
+                        dst_sheet = work_dir / "ref_sheet.jpg"
+                        shutil.copy2(raw_sheet, dst_sheet)
+                        sheet_note = (
+                            f"请先用你的视觉读图工具观察本地参考素材视频的 2fps 帧拼图 `{dst_sheet}`（ref_sheet.jpg），"
+                            "快速拆解其中的景别机位、动作节奏、灯光场景与情绪爆点，再结合下方候选库做合理二创搭配。\n"
+                        )
+
+                    source_block = ("\n".join(source_lines) + "\n") if source_lines else "（本次未绑定素材视频，按用户自然语言做纯原创同类二创）\n"
+                    cli_prompt = (
+                        "你是 MuseFlow 本地视频工作台的 AI 导演与二创编排助手。请仅输出合法 JSON，不要修改或创建任何文件。\n"
+                        + sheet_note
+                        + f"用户需求：{message}\n"
+                        + f"当前锁定基础人模：{char['name']}（已有 {len(char.get('expression_tiles') or [])} 格表情细节包）\n"
+                        + source_block
+                        + f"\n【服装参考库候选（仅作人类日常审美与风格软参考，不是 1:1 复刻）】\n{cos_brief or '（无）'}\n"
+                        + f"\n【姿势参考库候选（仅作自然人体动作与构图软参考，严禁僵硬摆拍）】\n{pose_brief or '（无）'}\n"
+                        + f"\n【表情动作库候选（仅作自然人体微表情节奏软参考，禁止机械照搬）】\n{motion_brief or '（无）'}\n\n"
+                        + "编排硬规则：\n"
+                        + "1. 服装库、姿势库与表情动作库只是给你的审美与人体原始自然动作参考，绝对不是完全复刻；必须保证动作松弛流畅、符合人体自然动力学和人类审美。\n"
+                        + "2. 用户说复刻/只换脸时 mode=exact_replica 且默认 face_only=true；用户说同类二创/穿搭/姿势/原创/结合素材二创时 mode=similar_type 且 face_only=false。\n"
+                        + "3. 请先在 video_breakdown_zh 中用 2-3 句中文总结你对素材视频的拆解（机位、节奏、氛围）以及为什么选这套二创搭配。\n"
+                        + "4. 请从上方候选 ID 中真实挑选最合理的 picked_costume_ids（3-6 个，最搭的排最前）、picked_pose_ids（3-6 个）和 picked_motion_ids（3 个自然连贯动作，优先避开标记为最近推过的条目）。\n"
+                        + "5. 只输出符合 Schema 的合法 JSON。"
+                    )
+                    raw_reply, cli_meta = _run_cli_headless(
+                        cli_bin=cli_bin,
+                        model=cli_model,
+                        prompt_text=cli_prompt,
+                        work_dir=work_dir,
+                        schema=DIRECTOR_PLAN_SCHEMA,
+                        timeout=60,
+                    )
                 parsed = _extract_json_block(raw_reply)
                 if parsed and isinstance(parsed.get("reply_zh"), str) and parsed["reply_zh"].strip():
+                    ai_picked = True
+                    cli_used = str((cli_meta or {}).get("cli_kind") or cli_kind)
                     plan["reply_zh"] = parsed["reply_zh"].strip()
+                    video_breakdown_zh = str(parsed.get("video_breakdown_zh") or "").strip()
                     if parsed.get("mode") in ("exact_replica", "similar_type"):
                         plan["mode"] = parsed["mode"]
                     if isinstance(parsed.get("face_only"), bool):
@@ -327,26 +403,38 @@ class WorkflowChatDirector:
                     if isinstance(parsed.get("count"), int):
                         plan["count"] = max(1, min(4, parsed["count"]))
                     if isinstance(parsed.get("duration"), int):
-                        plan["duration"] = max(4, min(30, parsed["duration"]))
+                        plan["duration"] = max(3 if video_model == OMNI else 4, min(15 if video_model == OMNI else 30, parsed["duration"]))
                     if parsed.get("vivacity_level") in ("subtle", "natural", "lively"):
                         plan["vivacity_level"] = parsed["vivacity_level"]
                     if isinstance(parsed.get("idea_zh"), str) and parsed["idea_zh"].strip():
                         plan["idea"] = parsed["idea_zh"].strip()
-                    if not pinned_costumes and isinstance(parsed.get("picked_costume_ids"), list):
+                    if isinstance(parsed.get("picked_costume_ids"), list):
                         ai_cos = [self.pose_gallery.get_item(str(x)) for x in parsed["picked_costume_ids"]]
                         ai_cos = [x for x in ai_cos if x]
                         if ai_cos:
-                            plan["costume_refs"] = ai_cos[: plan["count"]]
-                    if not pinned_poses and isinstance(parsed.get("picked_pose_ids"), list):
+                            seen_c = {x["id"] for x in ai_cos}
+                            rec_costumes = (ai_cos + [x for x in costume_pool if x["id"] not in seen_c])[:6]
+                            if not pinned_costumes and (plan["mode"] == "similar_type" or not plan["face_only"]):
+                                plan["costume_refs"] = ai_cos[: plan["count"]]
+                    if isinstance(parsed.get("picked_pose_ids"), list):
                         ai_poses = [self.pose_gallery.get_item(str(x)) for x in parsed["picked_pose_ids"]]
                         ai_poses = [x for x in ai_poses if x]
                         if ai_poses:
-                            plan["pose_refs"] = ai_poses[: plan["count"]]
-            except Exception:  # noqa: BLE001
-                pass
+                            seen_p = {x["id"] for x in ai_poses}
+                            rec_poses = (ai_poses + [x for x in pose_pool if x["id"] not in seen_p])[:6]
+                            if not pinned_poses and plan["mode"] == "similar_type":
+                                plan["pose_refs"] = ai_poses[: plan["count"]]
+                    if not pinned_motions and isinstance(parsed.get("picked_motion_ids"), list) and self.expression_motions:
+                        ai_m = self.expression_motions.get_items_by_ids([str(x) for x in parsed["picked_motion_ids"]])
+                        if ai_m:
+                            ai_chosen_motions = ai_m[:3]
+            except Exception as exc:  # noqa: BLE001
+                cli_error = str(exc).splitlines()[0][:180]
 
-        # 若用户已挑选表情动作库胶囊/驱动视频，直接纳入工作流；同类二创未挑选时由 AI 结合历史去重匹配 3 段自然动态参考
+        # 若用户已挑选表情动作库胶囊/驱动视频，直接纳入工作流；否则优先用本地 CLI Agent 挑出的自然动作，再回退到历史去重推荐
         chosen_motions = list(pinned_motions)
+        if not chosen_motions and ai_chosen_motions and plan["mode"] == "similar_type":
+            chosen_motions = ai_chosen_motions
         if not chosen_motions and plan["mode"] == "similar_type" and self.expression_motions:
             chosen_motions = self.expression_motions.recommend_for_text(
                 message, limit=3, exclude_ids=recent_motion_ids
@@ -442,6 +530,10 @@ class WorkflowChatDirector:
             "id": f"msg_{uuid.uuid4().hex[:8]}",
             "role": "assistant",
             "text": plan["reply_zh"] + motion_notice + wf_notice + (f"\n（提示：{launch_error}）" if launch_error else ""),
+            "video_breakdown_zh": video_breakdown_zh,
+            "ai_picked": ai_picked,
+            "cli_used": cli_used,
+            "cli_error": cli_error,
             "plan": plan,
             "recommended_costumes": rec_costumes,
             "recommended_poses": rec_poses,
@@ -458,6 +550,10 @@ class WorkflowChatDirector:
             "user_message": user_msg,
             "assistant_message": assistant_msg,
             "plan": plan,
+            "ai_picked": ai_picked,
+            "cli_used": cli_used,
+            "cli_error": cli_error,
+            "video_breakdown_zh": video_breakdown_zh,
             "workflow": created_workflow,
             "recommended_costumes": rec_costumes,
             "recommended_poses": rec_poses,

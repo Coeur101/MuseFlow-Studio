@@ -246,6 +246,10 @@ export const api = {
       user_message: DirectorMessage
       assistant_message: DirectorMessage
       plan: DirectorPlan
+      ai_picked?: boolean
+      cli_used?: string
+      cli_error?: string
+      video_breakdown_zh?: string
       workflow: WorkflowPreset | null
       recommended_costumes: PoseGalleryItem[]
       recommended_poses: PoseGalleryItem[]

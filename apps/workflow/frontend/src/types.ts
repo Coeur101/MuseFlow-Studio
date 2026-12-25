@@ -492,6 +492,10 @@ export interface DirectorMessage {
   id: string
   role: 'user' | 'assistant'
   text: string
+  video_breakdown_zh?: string
+  ai_picked?: boolean
+  cli_used?: string
+  cli_error?: string
   pinned_costumes?: PoseGalleryItem[]
   pinned_poses?: PoseGalleryItem[]
   plan?: DirectorPlan
