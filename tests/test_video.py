@@ -541,6 +541,61 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(names, ["参考图1.jpg", "参考图2.jpg"])
             browser.close()
 
+    def test_flow_upload_waits_for_consent_dialog_and_clicks_add_to_prompt(self):
+        from playwright.sync_api import sync_playwright
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root, sync_playwright() as pw:
+            tmp = Path(root)
+            f1 = tmp / "参考图1.jpg"
+            f1.write_bytes(b"\xff\xd8\xff\xe0img1")
+            browser = pw.chromium.launch(executable_path=app.CFG.chromium, headless=True)
+            page = browser.new_page()
+            html = """
+            <div role="textbox" aria-label="您希望创作什么？" contenteditable="true" class="ProseMirror"></div>
+            <button type="button" class="add-menu-trigger" aria-label="在提示框中添加素材">add</button>
+            <div id="overlay" style="display:none">
+              <button type="button" class="sidebar-upload-btn">upload 上传媒体</button>
+              <button type="button" id="uploading" style="display:none">正在上传 参考图1</button>
+              <button type="button" id="attach" disabled>添加到提示</button>
+            </div>
+            <div id="consent" role="dialog" style="position:fixed;inset:0;background:rgba(0,0,0,.5)">
+              <p>用户规则与条款</p>
+              <button type="button" id="agree">同意</button>
+            </div>
+            <script>
+              window._attached = false;
+              window._uploaded = [];
+              setTimeout(() => { document.getElementById('consent')?.remove(); }, 500);
+              document.querySelector('.add-menu-trigger').addEventListener('click', () => {
+                document.getElementById('overlay').style.display = 'block';
+              });
+              document.querySelector('.sidebar-upload-btn').addEventListener('click', () => {
+                const inp = document.createElement('input');
+                inp.type = 'file';
+                inp.onchange = () => {
+                  window._uploaded.push(inp.files[0]?.name || '');
+                  document.getElementById('uploading').style.display = 'inline-block';
+                  setTimeout(() => {
+                    document.getElementById('uploading').style.display = 'none';
+                    document.getElementById('attach').disabled = false;
+                  }, 300);
+                };
+                inp.click();
+              });
+              document.getElementById('attach').addEventListener('click', () => {
+                window._attached = true;
+                document.getElementById('overlay').style.display = 'none';
+              });
+            </script>
+            """
+            page.set_content(html)
+            notices = []
+            app.FlowProvider._upload_files(page, [f1], report=lambda p, m: notices.append(m))
+            self.assertEqual(page.evaluate("window._uploaded"), ["参考图1.jpg"])
+            self.assertTrue(page.evaluate("window._attached"))
+            self.assertTrue(any("弹窗" in m or "同意" in m for m in notices))
+            browser.close()
+
+
 
 
 

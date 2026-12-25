@@ -289,9 +289,32 @@ class FlowProvider:
         return page
 
     @staticmethod
-    def _upload_files(page, files):
-        # 兼容直出 input[type=file]、单步上传按钮，以及新版 flow.google.com 的「+ 添加素材 -> 上传媒体」两步浮层。
+    def _wait_for_dialog_clear(page, *, report=None, cancelled=None, stopping=None, timeout_sec=90.0):
+        dialog = page.locator('[role="dialog"]:visible, mat-dialog-container:visible')
+        if dialog.count() == 0:
+            return False
+        if report:
+            report(15, "Google Flow 弹出用户规则/确认弹窗，请在专用 Chrome 窗口点击同意，同意后将自动继续")
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        deadline = time.monotonic() + timeout_sec
+        while dialog.count() > 0:
+            if (cancelled and cancelled.is_set()) or (stopping and stopping.is_set()):
+                raise RuntimeError("已停止本地等待")
+            if time.monotonic() > deadline:
+                raise RuntimeError("等待用户在 Google Flow 窗口确认规则弹窗超时，请同意后重试")
+            page.wait_for_timeout(500)
+        page.wait_for_timeout(300)
+        return True
+
+    @classmethod
+    def _upload_files(cls, page, files, *, report=None, cancelled=None, stopping=None):
+        # 兼容直出 input[type=file]、单步上传按钮，以及新版 flow.google.com 的「+ 添加素材 -> 上传媒体 -> 添加到提示」浮层。
         upload_re = re.compile(r"(上传媒体|上传素材|Upload media|Upload|\b上传\b)", re.I)
+        attach_re = re.compile(r"^(添加到提示|Add to prompt|添加至提示)$", re.I)
+        uploading_re = re.compile(r"(正在上传|Uploading)", re.I)
         trigger_sel = (
             'button.add-menu-trigger, '
             'button[aria-label*="添加素材"], '
@@ -314,29 +337,62 @@ class FlowProvider:
             return None
 
         for path in files:
-            direct = page.locator("input[type=file]")
-            if direct.count() == 1:
-                direct.set_input_files(str(path))
-                page.wait_for_timeout(1200)
+            for attempt in range(2):
+                cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping)
+                try:
+                    direct = page.locator("input[type=file]")
+                    if direct.count() == 1:
+                        direct.set_input_files(str(path))
+                        page.wait_for_timeout(1000)
+                        break
+                    target_btn = find_visible_upload()
+                    if target_btn is None:
+                        trigger = page.locator(trigger_sel)
+                        if trigger.count() > 0:
+                            trigger.first.click()
+                            page.wait_for_timeout(450)
+                        cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping)
+                        direct = page.locator("input[type=file]")
+                        if direct.count() == 1:
+                            direct.set_input_files(str(path))
+                            page.wait_for_timeout(1000)
+                            break
+                        target_btn = find_visible_upload()
+                    if target_btn is None:
+                        raise RuntimeError("未找到 Google Flow 上传媒体按钮，请确认项目编辑栏已打开")
+                    with page.expect_file_chooser(timeout=10000) as pick:
+                        target_btn.click()
+                    pick.value.set_files(str(path))
+                    break
+                except Exception:
+                    if attempt == 0 and cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping):
+                        continue
+                    raise
+
+            # 上传后若弹出首次使用规则/协议弹窗，先等待用户点击同意，再等素材上传完成。
+            page.wait_for_timeout(600)
+            cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping)
+            up_deadline = time.monotonic() + 35.0
+            while time.monotonic() < up_deadline:
+                if (cancelled and cancelled.is_set()) or (stopping and stopping.is_set()):
+                    raise RuntimeError("已停止本地等待")
+                cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping)
+                if page.get_by_role("button", name=uploading_re).locator("visible=true").count() == 0:
+                    break
+                page.wait_for_timeout(400)
+            page.wait_for_timeout(400)
+
+        # 若浮层内有已启用的「添加到提示」按钮，自动点击将素材挂入提示框。
+        attach_btn = page.get_by_role("button", name=attach_re)
+        for idx in range(attach_btn.count()):
+            cand = attach_btn.nth(idx)
+            try:
+                if cand.is_visible() and cand.is_enabled():
+                    cand.click()
+                    page.wait_for_timeout(400)
+                    break
+            except Exception:
                 continue
-            target_btn = find_visible_upload()
-            if target_btn is None:
-                trigger = page.locator(trigger_sel)
-                if trigger.count() > 0:
-                    trigger.first.click()
-                    page.wait_for_timeout(450)
-                direct = page.locator("input[type=file]")
-                if direct.count() == 1:
-                    direct.set_input_files(str(path))
-                    page.wait_for_timeout(1200)
-                    continue
-                target_btn = find_visible_upload()
-            if target_btn is None:
-                raise RuntimeError("未找到 Google Flow 上传媒体按钮，请确认项目编辑栏已打开")
-            with page.expect_file_chooser(timeout=8000) as pick:
-                target_btn.click()
-            pick.value.set_files(str(path))
-            page.wait_for_timeout(1500)
 
         # 若素材浮层仍展开，主动按 Escape 收起以免遮挡提示词输入框。
         if page.locator("button.sidebar-upload-btn:visible, .cdk-overlay-backdrop:visible").count() > 0:
@@ -385,7 +441,8 @@ class FlowProvider:
                 self.message = str(exc).splitlines()[0][:240]
                 if cmd[0] == "run":
                     self.store.update_task(cmd[1], status="failed", error=self.message)
-                if "closed" in str(exc).lower() or "target" in str(exc).lower():
+                err_low = str(exc).lower()
+                if any(tok in err_low for tok in ("has been closed", "connection closed", "browser closed", "原浏览器已关闭")):
                     self._disconnect_cdp()
                     self.project = ""
             finally:
@@ -407,6 +464,7 @@ class FlowProvider:
         if clean_url != project.rstrip("/") and not clean_url.startswith(project.rstrip("/") + "/"):
             raise RuntimeError("当前项目已改变，请返回绑定的 Flow 项目后重试")
         page.bring_to_front()
+        self._wait_for_dialog_clear(page, report=report, cancelled=self.cancelled, stopping=self.stopping)
         editor = page.locator('[contenteditable="true"]:visible, textarea:visible')
         if editor.count() != 1:
             raise RuntimeError("未找到唯一的 Flow 提示词输入框，请打开视频编辑器并关闭弹窗")
@@ -414,7 +472,8 @@ class FlowProvider:
         if existing:
             raise RuntimeError("输入框已有草稿，请先保存或清空草稿")
         if files:
-            self._upload_files(page, files)
+            self._upload_files(page, files, report=report, cancelled=self.cancelled, stopping=self.stopping)
+        self._wait_for_dialog_clear(page, report=report, cancelled=self.cancelled, stopping=self.stopping)
         editor.fill(prompt)
         desc = f"Omni Flash 1.2 · {opts['duration']}s · {opts['aspect_ratio']} · {opts['resolution']}"
         downloads = []
