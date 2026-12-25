@@ -15,5 +15,6 @@ __pycache__/
 *.key
 *.zip
 .runtime/
+.agents/
 *.local
 
