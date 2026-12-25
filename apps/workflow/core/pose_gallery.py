@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import random
 import re
 import threading
 import urllib.parse
@@ -305,9 +306,19 @@ class PoseGalleryStore:
             "categories": categories,
         }
 
-    def recommend_for_text(self, text: str, *, kind: str, limit: int = 6) -> list[dict]:
-        """根据用户对话自然语言提取视觉关键词，智能推荐最契合的服装或姿势参考图。"""
+    def recommend_for_text(
+        self,
+        text: str,
+        *,
+        kind: str,
+        limit: int = 6,
+        exclude_ids: set[str] | list[str] | None = None,
+    ) -> list[dict]:
+        """根据用户对话自然语言提取视觉关键词，结合历史去重与多样化采样推荐契合的服装或姿势参考图。"""
+        self._ensure_loaded()
         raw = (text or "").strip()
+        k = kind if kind in ("costume", "pose") else "costume"
+        excluded = {str(x) for x in (exclude_ids or []) if x}
         # 常见中文穿搭/风格同义词扩充，提高召回率
         syn_map = {
             "甜妹": "荷叶边 针织 百褶裙 粉色 奶油 甜美",
@@ -337,17 +348,68 @@ class PoseGalleryStore:
                 expanded_tokens.append(seg)
 
         query = " ".join(dict.fromkeys(expanded_tokens))
-        res = self.search(kind=kind, q=query, page=1, page_size=limit)
-        items = res["items"]
+        pool_size = max(limit * 8, 48)
+        matched = self.search(kind=k, q=query, page=1, page_size=min(60, pool_size))["items"] if query else []
+
+        # 从匹配池与全库随机候选中组合采样池，优先避开最近推荐过的 ID 并兼顾分类多样性
+        all_source = list(self._items_by_kind.get(k) or [])
+        if k == "pose":
+            front_pool = [it for it in all_source if it.get("angle") in ("正面", "斜前")]
+            base_pool = front_pool if len(front_pool) >= limit * 2 else all_source
+        else:
+            base_pool = all_source
+
+        pool: list[dict] = []
+        seen_ids: set[str] = set()
+        for it in matched:
+            if it["id"] not in seen_ids:
+                pool.append(it)
+                seen_ids.add(it["id"])
+        if len(pool) < limit * 4 and base_pool:
+            extra_candidates = [it for it in base_pool if it["id"] not in seen_ids]
+            random.shuffle(extra_candidates)
+            for it in extra_candidates[: max(limit * 6, 36)]:
+                pool.append(self._decorate_urls(it))
+                seen_ids.add(it["id"])
+
+        fresh = [it for it in pool if it["id"] not in excluded]
+        recent = [it for it in pool if it["id"] in excluded]
+
+        # 仅在相关度前列窗口内做随机打散并优先不同分类，保证既贴题又每次对话不重样
+        def _pick_diverse(cands: list[dict], need: int, already_ids: set[str]) -> list[dict]:
+            if need <= 0 or not cands:
+                return []
+            # 前段高相关候选中随机抽取，同时尽量分散类目
+            window = list(cands[: max(need * 5, 24)])
+            random.shuffle(window)
+            out: list[dict] = []
+            used_cats: set[str] = set()
+            leftovers: list[dict] = []
+            for it in window:
+                if it["id"] in already_ids:
+                    continue
+                cat = str(it.get("category") or "")
+                if cat and cat not in used_cats:
+                    out.append(it)
+                    already_ids.add(it["id"])
+                    used_cats.add(cat)
+                else:
+                    leftovers.append(it)
+                if len(out) >= need:
+                    return out
+            for it in leftovers:
+                if it["id"] in already_ids:
+                    continue
+                out.append(it)
+                already_ids.add(it["id"])
+                if len(out) >= need:
+                    return out
+            return out
+
+        picked_ids: set[str] = set()
+        items = _pick_diverse(fresh, limit, picked_ids)
         if len(items) < limit:
-            fallback = self.search(kind=kind, q="", page=1, page_size=limit)["items"]
-            seen = {x["id"] for x in items}
-            for fb in fallback:
-                if fb["id"] not in seen:
-                    items.append(fb)
-                    seen.add(fb["id"])
-                if len(items) >= limit:
-                    break
+            items.extend(_pick_diverse(recent, limit - len(items), picked_ids))
         return items[:limit]
 
     @staticmethod

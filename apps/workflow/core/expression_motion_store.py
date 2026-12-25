@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import random
 import re
 import subprocess
 import threading
@@ -481,40 +482,72 @@ class ExpressionMotionStore:
                 out.append(it)
         return out
 
-    def recommend_for_text(self, text: str, limit: int = 3) -> list[dict]:
-        """按用户中文需求自动推荐 1 条合理节奏的「开场 → 中段 → 收尾」动态表情动作组合。"""
+    def recommend_for_text(
+        self,
+        text: str,
+        limit: int = 3,
+        *,
+        exclude_ids: set[str] | list[str] | None = None,
+    ) -> list[dict]:
+        """按用户中文需求并结合历史去重，自动推荐多样化且自然连贯的「开场 → 中段 → 收尾」动态表情动作组合。"""
         q = (text or "").lower()
+        excluded = {str(x) for x in (exclude_ids or []) if x}
         all_items = self.list_items()
-        # 优先检测用户是否明确要某种风格套路
-        if any(k in q for k in ("国风", "汉服", "旗袍", "温柔", "仙", "古风")):
-            combo = next((c for c in DEFAULT_EXPRESSION_COMBOS if c["id"] == "combo_guofeng_soft"), None)
-            if combo:
-                return self.get_items_by_ids(combo["motion_ids"][:limit])
-        if any(k in q for k in ("甜酷", "御姐", "高冷", "反差", "酷", "辣妹")):
-            combo = next((c for c in DEFAULT_EXPRESSION_COMBOS if c["id"] == "combo_cool_contrast"), None)
-            if combo:
-                return self.get_items_by_ids(combo["motion_ids"][:limit])
-        if any(k in q for k in ("手势舞", "女团", "元气", "wink", "眨眼", "比心", "活泼")):
-            combo = next((c for c in DEFAULT_EXPRESSION_COMBOS if c["id"] == "combo_gesture_idol"), None)
-            if combo:
-                return self.get_items_by_ids(combo["motion_ids"][:limit])
-        if any(k in q for k in ("居家", "随拍", "松弛", "日常", "自然", "跟唱")):
-            combo = next((c for c in DEFAULT_EXPRESSION_COMBOS if c["id"] == "combo_casual_daily"), None)
-            if combo:
-                return self.get_items_by_ids(combo["motion_ids"][:limit])
+        if not all_items:
+            return []
 
-        # 关键词打分兜底
-        scored = []
-        for idx, it in enumerate(all_items):
+        # 为不同风格方向准备关键词加权，而非锁死单一静态组合，确保连续对话有新鲜变化
+        vibe_boosts: list[tuple[tuple[str, ...], str, tuple[str, ...]]] = [
+            (("国风", "汉服", "旗袍", "温柔", "仙", "古风"), "combo_guofeng_soft", ("温柔", "浅笑", "含蓄", "垂眸", "撩发", "回眸")),
+            (("甜酷", "御姐", "高冷", "反差", "酷", "辣妹"), "combo_cool_contrast", ("反差", "挑眉", "甜酷", "微抬", "自信", "轻笑")),
+            (("手势舞", "女团", "元气", "wink", "眨眼", "比心", "活泼"), "combo_gesture_idol", ("眨眼", "手势", "元气", "比心", "歪头", "露齿")),
+            (("居家", "随拍", "松弛", "日常", "自然", "跟唱"), "combo_casual_daily", ("松弛", "自然", "居家", "微笑", "轻晃", "随拍")),
+        ]
+        matched_combo_ids: set[str] = set()
+        vibe_words: list[str] = []
+        for triggers, cid, words in vibe_boosts:
+            if any(k in q for k in triggers):
+                vibe_words.extend(words)
+                combo = next((c for c in DEFAULT_EXPRESSION_COMBOS if c["id"] == cid), None)
+                if combo:
+                    matched_combo_ids.update(combo["motion_ids"])
+
+        raw_tokens = [tok for tok in re.split(r"[\s,，。、/+]+", q) if len(tok) >= 2]
+        scored: list[tuple[float, dict]] = []
+        for it in all_items:
             blob = " ".join([it.get("name", ""), it.get("category", ""), it.get("beat_arc_zh", ""), *it.get("tags", [])]).lower()
-            sc = sum(3 for tok in re.split(r"[\s,，。、/+]+", q) if len(tok) >= 2 and tok in blob)
+            sc = 0.0
+            sc += sum(3.0 for tok in raw_tokens if tok in blob)
+            sc += sum(2.0 for w in vibe_words if w in blob)
+            if it["id"] in matched_combo_ids:
+                sc += 2.5
             if it.get("kind") == "motion_video":
-                sc += 1
-            scored.append((sc, -idx, it))
-        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        if scored and scored[0][0] > 0:
-            return [x[2] for x in scored[:limit]]
-        return self.get_items_by_ids(DEFAULT_EXPRESSION_COMBOS[0]["motion_ids"][:limit])
+                sc += 1.0
+            # 最近对话已推荐过的动作大幅降权，鼓励轮换不同自然动作
+            if it["id"] in excluded:
+                sc -= 10.0
+            # 轻微随机扰动，避免同等分值每次固定排最前
+            sc += random.uniform(0.0, 1.8)
+            scored.append((sc, it))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        chosen: list[dict] = []
+        used_cats: set[str] = set()
+        leftovers: list[dict] = []
+        for _, it in scored:
+            cat = str(it.get("category") or "")
+            if cat and cat not in used_cats:
+                chosen.append(it)
+                used_cats.add(cat)
+            else:
+                leftovers.append(it)
+            if len(chosen) >= limit:
+                break
+        for it in leftovers:
+            if len(chosen) >= limit:
+                break
+            chosen.append(it)
+        return chosen[:limit]
 
     def _extract_video_previews(self, video_path: Path, uid: str) -> tuple[Path, Path, float]:
         thumb_path = self.clips_dir / f"{uid}_thumb.jpg"

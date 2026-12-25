@@ -257,9 +257,30 @@ class WorkflowChatDirector:
         pinned_motion_ids = [str(x).strip() for x in (body.get("motion_ids") or []) if str(x).strip()]
         pinned_motions = self.expression_motions.get_items_by_ids(pinned_motion_ids) if (pinned_motion_ids and self.expression_motions) else []
 
-        # 从 ai-pose-gallery-zh 本地索引中实时检索最匹配的服装 & 姿势卡片供用户直观参考挑选
-        rec_costumes = self.pose_gallery.recommend_for_text(message, kind="costume", limit=6)
-        rec_poses = self.pose_gallery.recommend_for_text(message, kind="pose", limit=6)
+        # 收集最近几轮对话已推荐过的服装、姿势与表情动作 ID，避免连续对话每次都重复推荐同一批
+        recent_costume_ids: set[str] = set()
+        recent_pose_ids: set[str] = set()
+        recent_motion_ids: set[str] = set()
+        recent_assistant = [m for m in self.list_history(limit=12) if m.get("role") == "assistant"][-3:]
+        for prev in recent_assistant:
+            for item in (prev.get("recommended_costumes") or []):
+                if isinstance(item, dict) and item.get("id"):
+                    recent_costume_ids.add(str(item["id"]))
+            for item in (prev.get("recommended_poses") or []):
+                if isinstance(item, dict) and item.get("id"):
+                    recent_pose_ids.add(str(item["id"]))
+            prev_plan = prev.get("plan") if isinstance(prev.get("plan"), dict) else {}
+            for mid in (prev_plan.get("motion_ids") or []):
+                if mid:
+                    recent_motion_ids.add(str(mid))
+
+        # 从 ai-pose-gallery-zh 本地索引中实时检索并多样化采样最匹配的服装 & 姿势卡片供用户参考挑选
+        rec_costumes = self.pose_gallery.recommend_for_text(
+            message, kind="costume", limit=6, exclude_ids=recent_costume_ids
+        )
+        rec_poses = self.pose_gallery.recommend_for_text(
+            message, kind="pose", limit=6, exclude_ids=recent_pose_ids
+        )
 
         plan = self._heuristic_plan(
             message=message,
@@ -324,10 +345,12 @@ class WorkflowChatDirector:
             except Exception:  # noqa: BLE001
                 pass
 
-        # 若用户已挑选表情动作库胶囊/驱动视频，直接纳入工作流；同类二创未挑选时由 AI 自动匹配 3 段去僵动态表情动作连招
+        # 若用户已挑选表情动作库胶囊/驱动视频，直接纳入工作流；同类二创未挑选时由 AI 结合历史去重匹配 3 段自然动态参考
         chosen_motions = list(pinned_motions)
         if not chosen_motions and plan["mode"] == "similar_type" and self.expression_motions:
-            chosen_motions = self.expression_motions.recommend_for_text(message, limit=3)
+            chosen_motions = self.expression_motions.recommend_for_text(
+                message, limit=3, exclude_ids=recent_motion_ids
+            )
         chosen_motion_ids = [m["id"] for m in chosen_motions]
         plan["motion_ids"] = chosen_motion_ids
         plan["motion_names"] = [m["name"] for m in chosen_motions]

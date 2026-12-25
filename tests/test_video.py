@@ -314,6 +314,81 @@ class VideoTests(unittest.TestCase):
         self.assertIn("NOT rigid 1:1", mp)
         self.assertIn("human biomechanics", mp.lower())
 
+    def test_director_chat_varies_recommendations_across_turns(self):
+        from core.chat_director import WorkflowChatDirector
+        from core.preset_store import PresetStore
+        from core.pose_gallery import PoseGalleryStore
+        from core.expression_motion_store import ExpressionMotionStore
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
+            d = Path(root)
+            face = d / "face.jpg"
+            face.write_bytes(b"\xff\xd8\xff\xe0test")
+            chars = [{"id": "char_1", "name": "测试人模", "path": str(face), "preview_url": "/face.jpg", "expression_tiles": []}]
+            presets = PresetStore(d)
+            pose_gallery = PoseGalleryStore(d)
+            pose_gallery._loaded = True
+            pose_gallery._items_by_kind = {
+                "costume": [
+                    {
+                        "id": f"cos_{i}", "kind": "costume", "title": f"甜妹针织穿搭 {i}",
+                        "category": f"风格{i % 4}", "style": "写实", "tags": ["甜妹", "针织"],
+                        "prompt_hint": f"sweet outfit {i}", "summary_zh": f"甜妹穿搭 {i}",
+                        "thumb_rel": f"t_{i}.jpg", "img_rel": f"i_{i}.jpg",
+                        "search_text": f"cos_{i} 甜妹 针织 百褶裙 风格{i % 4}",
+                    }
+                    for i in range(16)
+                ],
+                "pose": [
+                    {
+                        "id": f"pose_{i}", "kind": "pose", "title": f"可爱手势舞站姿 {i}",
+                        "category": f"姿势{i % 4}", "angle": "正面", "tags": ["可爱系", "正面"],
+                        "prompt_hint": f"cute pose {i}", "summary_zh": f"可爱站姿 {i}",
+                        "thumb_rel": f"pt_{i}.jpg", "img_rel": f"pi_{i}.jpg",
+                        "search_text": f"pose_{i} 可爱系 站姿 正面 上半身 姿势{i % 4}",
+                    }
+                    for i in range(16)
+                ],
+            }
+            pose_gallery._by_id = {
+                it["id"]: it for arr in pose_gallery._items_by_kind.values() for it in arr
+            }
+            motions = ExpressionMotionStore(d, lambda p: p)
+            gacha = GachaBatchEngine(
+                data_dir=d,
+                outputs_dir=d / "outputs",
+                presets=presets,
+                pose_gallery=pose_gallery,
+                expression_motions=motions,
+                get_workflow_engine_fn=lambda: Mock(),
+                list_characters_fn=lambda: chars,
+                load_state_fn=lambda: {"candidates": []},
+                load_settings_fn=lambda: {"gemini_cli_bin": "agy", "gemini_model": ""},
+                path_to_web_url_fn=lambda p: p,
+            )
+            director = WorkflowChatDirector(
+                data_dir=d,
+                pose_gallery=pose_gallery,
+                get_gacha_engine_fn=lambda: gacha,
+                list_characters_fn=lambda: chars,
+                load_state_fn=lambda: {"candidates": []},
+                load_settings_fn=lambda: {"gemini_cli_bin": "agy", "gemini_model": ""},
+                expression_motions=motions,
+            )
+            r1 = director.chat({"message": "按甜妹居家手势舞做同类二创，抽 2 张", "character_id": "char_1"})
+            r2 = director.chat({"message": "按甜妹居家手势舞做同类二创，抽 2 张", "character_id": "char_1"})
+            c1 = [x["id"] for x in r1["recommended_costumes"]]
+            c2 = [x["id"] for x in r2["recommended_costumes"]]
+            p1 = [x["id"] for x in r1["recommended_poses"]]
+            p2 = [x["id"] for x in r2["recommended_poses"]]
+            m1 = list(r1["plan"].get("motion_ids") or [])
+            m2 = list(r2["plan"].get("motion_ids") or [])
+            self.assertEqual(len(c1), 6)
+            self.assertEqual(len(c2), 6)
+            self.assertNotEqual(set(c1), set(c2))
+            self.assertNotEqual(set(p1), set(p2))
+            self.assertNotEqual(m1, m2)
+
+
 
 
 
