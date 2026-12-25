@@ -2010,10 +2010,21 @@ def control_flow(action: str, body: dict = Body(default={}), _=Depends(auth)):
         if not flow.active or flow.active != body.get("id"):
             raise HTTPException(409, "任务已变更")
         flow.cancelled.set()
-    elif action in ("open", "bind"):
+    elif action == "open":
         if flow.active or not flow.queue.empty():
             raise HTTPException(409, "Flow 正在执行任务")
-        flow.enqueue((action, body.get("automatic") is True))
+        flow.enqueue(("open",))
+    elif action == "bind":
+        if flow.active or not flow.queue.empty():
+            raise HTTPException(409, "Flow 正在执行任务")
+        want_headless = body.get("headless") is True
+        want_auto = True if want_headless else (body.get("automatic") is True)
+        flow.enqueue(("bind", want_auto, want_headless))
+    elif action == "headless":
+        if flow.active or not flow.queue.empty():
+            raise HTTPException(409, "Flow 正在执行任务")
+        enabled = body.get("enabled", True) is not False
+        flow.enqueue(("headless", enabled))
     else:
         raise HTTPException(404, "未知命令")
     return {"ok": True}

@@ -595,6 +595,111 @@ class VideoTests(unittest.TestCase):
             self.assertTrue(any("弹窗" in m or "同意" in m for m in notices))
             browser.close()
 
+    def test_flow_persists_state_and_builds_headless_cmd(self):
+        from config import Config
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
+            cfg = Config(base_dir=root)
+            cfg.ensure_dirs()
+            service = app.FlowProvider(cfg, app.store)
+            proj = "https://flow.google.com/project/9d064932-303f-47ee-a2e6-f65a10ddf87f"
+            service.project = proj
+            service.headless = True
+            service.automatic = True
+            service.credits = "100 credits"
+            service._save_state()
+
+            reloaded = app.FlowProvider(cfg, app.store)
+            self.assertEqual(reloaded.project, proj)
+            self.assertTrue(reloaded.headless)
+            self.assertTrue(reloaded.automatic)
+            self.assertEqual(reloaded.credits, "100 credits")
+
+            cmd = reloaded._browser_cmd(19998, headless=True, start_url=proj)
+            self.assertIn("--headless=new", cmd)
+            self.assertIn("--window-size=1440,900", cmd)
+            self.assertEqual(cmd[-1], proj)
+            for forbidden in ("--enable-automation", "--remote-debugging-pipe", "--no-sandbox"):
+                self.assertNotIn(forbidden, cmd)
+
+    def test_flow_headless_end_to_end_new_dom_clears_draft_submits_and_downloads(self):
+        from playwright.sync_api import sync_playwright
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root, sync_playwright() as pw:
+            tmp = Path(root)
+            video = tmp / "gen.mp4"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=purple:s=360x640:d=3", "-c:v", "libx264", str(video)],
+                check=True,
+            )
+            encoded = base64.b64encode(video.read_bytes()).decode()
+            browser = pw.chromium.launch(executable_path=app.CFG.chromium, headless=True)
+            page = browser.new_page()
+            project = page.url
+            html = """
+            <div class="gallery">
+              <flow-video-tile>
+                <img class="thumbnail" src="https://flow.google.com/asb/old_input_video">
+                <button type="button" class="download-button" aria-label="下载">download</button>
+                <button type="button" class="footer-left" aria-label="动作视频"></button>
+              </flow-video-tile>
+            </div>
+            <div class="prompt-box-body">
+              <button type="button" aria-label="清除提示" onclick="document.querySelector('.ProseMirror').innerText=''">close</button>
+              <div role="textbox" aria-label="您希望创作什么？" contenteditable="true" class="ProseMirror">旧草稿内容</div>
+              <button type="button" class="generate-icon-button" aria-label="开始生成">arrow_forward</button>
+            </div>
+            <script>
+              window._submittedPrompt = '';
+              document.querySelector('.generate-icon-button').addEventListener('click', () => {
+                window._submittedPrompt = document.querySelector('.ProseMirror').innerText.trim();
+                setTimeout(() => {
+                  const tile = document.createElement('flow-video-tile');
+                  tile.innerHTML = '<img class="thumbnail" src="https://flow.google.com/asb/new_gen_001">'
+                    + '<button type="button" class="download-button" aria-label="下载">download</button>'
+                    + '<button type="button" class="footer-left" aria-label="新成片"></button>';
+                  tile.querySelector('.download-button').addEventListener('click', () => {
+                    const bytes = Uint8Array.from(atob('""" + encoded + """'), c => c.charCodeAt(0));
+                    const a = document.createElement('a');
+                    a.download = 'flow_output.mp4';
+                    a.href = URL.createObjectURL(new Blob([bytes], {type: 'video/mp4'}));
+                    a.click();
+                  });
+                  document.querySelector('.gallery').appendChild(tile);
+                }, 200);
+              });
+            </script>
+            """
+            page.route("**/*", lambda route: route.abort())
+            page.set_content(html)
+            brought_to_front = []
+            page.bring_to_front = lambda: brought_to_front.append(True)
+
+            service = app.FlowProvider(app.CFG, app.store)
+            service._page = lambda: page
+            service.project = project
+            service.headless = True
+            service.automatic = True
+            service.enqueue = Mock()
+            req = app.VideoRequest(model=OMNI, prompt="无头后台测试提示词", duration=8, resolution="720p")
+            created = service.submit(req)
+            command = service.enqueue.call_args.args[0]
+            service._run(*command[1:])
+            task = app.get_video(created["id"])
+            self.assertEqual(task["status"], "completed")
+            self.assertEqual(page.evaluate("window._submittedPrompt"), "无头后台测试提示词")
+            self.assertEqual(brought_to_front, [])
+            self.assertEqual(Path(app.get_video_content(created["id"]).path).read_bytes(), video.read_bytes())
+            browser.close()
+
+    def test_flow_headless_fails_fast_on_consent_dialog(self):
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=app.CFG.chromium, headless=True)
+            page = browser.new_page()
+            page.set_content('<div role="dialog">请先阅读并同意用户条款</div>')
+            with self.assertRaisesRegex(RuntimeError, "可视窗口"):
+                app.FlowProvider._wait_for_dialog_clear(page, headless=True, timeout_sec=0.3)
+            browser.close()
+
 
 
 

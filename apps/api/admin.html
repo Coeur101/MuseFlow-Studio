@@ -761,16 +761,18 @@
   <!-- ==================== 账号池 ==================== -->
   <section class="tab" id="tab-flow">
   <div class="card" style="padding:24px;max-width:900px;line-height:1.85">
-    <h2>Google Flow · Omni Flash 1.2</h2>
-    <p>打开独立的 Chrome 窗口，登录 Google，进入一个仅用于本工作台的项目。选择视频、模型和生成设置后绑定项目。</p>
+    <h2>Google Flow · Omni Flash 1.2（支持后台无头静默模式）</h2>
+    <p>首次使用时先打开可视 Chrome 窗口完成 Google 登录、点进独立项目并同意一次用户规则；随后点击「绑定并切入后台无头模式」，以后所有生成都会像 Muse 一样在后台静默执行，不再弹出浏览器窗口，重启软件也会自动记住项目绑定。</p>
     <div style="display:flex;gap:12px;flex-wrap:wrap;margin:18px 0">
-      <button class="primary" onclick="flowCommand('open')">打开 Google Flow</button>
-      <button onclick="flowCommand('bind')">绑定当前项目</button>
+      <button onclick="flowCommand('open')">打开可视窗口（登录/验证）</button>
+      <button class="primary" onclick="flowCommand('bind', {headless: true, automatic: true})">绑定并切入后台无头模式</button>
+      <button onclick="flowCommand('headless', {enabled: true})">切入后台无头模式</button>
+      <button onclick="flowCommand('bind', {headless: false, automatic: $('flowAuto').checked})">仅绑定（保留可视窗口）</button>
       <button onclick="flowCommand('stop')" id="flowStop" disabled>停止等待</button>
     </div>
-    <label><input id="flowAuto" type="checkbox" style="width:auto"> 绑定时启用实验性自动提交，确认页面参数一致后可能消耗积分</label>
+    <label><input id="flowAuto" type="checkbox" checked style="width:auto"> 保留可视窗口时启用自动提交（无头模式默认全自动提交与下载）</label>
     <p id="flowState" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:20px 0"></p>
-    <p>默认在专用窗口核对参考图和动作视频，选择视频编辑或素材生成，确认积分后生成。请只下载当前任务的 MP4，工作流会接收并继续验收。停止等待不会取消已提交的生成。</p>
+    <p style="color:var(--mut);font-size:13px">若长时间未用导致 Google 会话过期或弹出新条款，后台会自动暂停并提示；此时点「打开可视窗口（登录/验证）」确认一次，再点「切入后台无头模式」即可恢复静默运行。</p>
     <a href="http://127.0.0.1:18625/" target="_blank" rel="noopener">打开节点工作流 ↗</a>
   </div>
 </section>
@@ -2433,15 +2435,18 @@ async function refreshFlow() {
     const st = await api('/admin/flow');
     activeFlow = st.active;
     $('flowStop').disabled = !activeFlow;
+    const modeLabel = st.headless ? '后台无头静默（全自动）' : (st.automatic ? '可视窗口（自动提交）' : '可视窗口（手动确认）');
     $('flowState').textContent = [st.message, st.project || '未绑定项目',
-      (st.automatic ? '实验性自动提交' : '手动确认') + ' · 积分 ' + (st.credits || '未读取'),
+      modeLabel + ' · 积分 ' + (st.credits || '未读取'),
       '当前任务 ' + (st.active || '无') + ' · 等待 ' + st.pending].join('\n');
   } catch(e) { $('flowState').textContent = e.message; }
 }
-async function flowCommand(action) {
+async function flowCommand(action, extra) {
   try {
-    await api('/admin/flow/' + action, {method:'POST', body:JSON.stringify({automatic:$('flowAuto').checked,id:activeFlow})});
-    $('flowState').textContent='命令已发送，请等待浏览器响应';
+    const payload = Object.assign({automatic:$('flowAuto').checked, id:activeFlow}, extra || {});
+    await api('/admin/flow/' + action, {method:'POST', body:JSON.stringify(payload)});
+    $('flowState').textContent='命令已发送，请等待后台响应';
+    setTimeout(refreshFlow, 1000);
   } catch(e) { toast(e.message,'err'); }
 }
 setInterval(refreshFlow, 2500);

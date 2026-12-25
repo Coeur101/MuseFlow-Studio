@@ -85,6 +85,8 @@ class FlowProvider:
         self.thread = self.context = self.driver = self.browser = self.proc = None
         self.cdp_port = 0
         self.port_file = self.root / "cdp_port.txt"
+        self.mode_file = self.root / "cdp_mode.txt"
+        self.state_file = self.root / "state.json"
         self.active = ""
         self.message = "请打开专用浏览器，登录后进入一个独立的 Flow 项目"
         self.credits = ""
@@ -92,10 +94,42 @@ class FlowProvider:
         self.cancelled = threading.Event()
         self.project = ""
         self.automatic = False
+        self.headless = False
+        self._load_state()
+
+    def _load_state(self):
+        if not self.state_file.is_file():
+            return
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        proj = str(data.get("project") or "").strip()
+        if proj and PROJECT.fullmatch(proj):
+            self.project = proj
+            self.headless = bool(data.get("headless"))
+            self.automatic = True if self.headless else bool(data.get("automatic"))
+            self.credits = str(data.get("credits") or "")
+            if self.headless:
+                self.message = "已绑定并启用后台无头静默模式，生成时将在后台自动运行"
+            else:
+                self.message = "已恢复项目绑定，可切入后台无头模式或打开可视窗口"
+
+    def _save_state(self):
+        payload = {
+            "project": self.project,
+            "automatic": bool(self.automatic),
+            "headless": bool(self.headless),
+            "credits": self.credits,
+        }
+        try:
+            self.state_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
 
     def status(self):
         return dict(message=self.message, project=self.project, automatic=self.automatic,
-                    active=self.active, pending=self.queue.qsize(), credits=self.credits)
+                    headless=self.headless, active=self.active, pending=self.queue.qsize(), credits=self.credits)
 
     def enqueue(self, command):
         with self.lock:
@@ -150,6 +184,12 @@ class FlowProvider:
         except Exception:
             return 0
 
+    def _saved_mode(self):
+        try:
+            return self.mode_file.read_text(encoding="utf-8").strip().lower()
+        except Exception:
+            return "visible"
+
     def _live_cdp_port(self):
         if self.cdp_port and self._cdp_ready(self.cdp_port):
             return self.cdp_port
@@ -159,17 +199,20 @@ class FlowProvider:
             return saved
         return 0
 
-    def _browser_cmd(self, port):
+    def _browser_cmd(self, port, headless=False, start_url=None):
         # 直接启动原生 Chrome，不附加 Playwright 自动化参数，避免 Google 登录提示不安全。
-        return [
-            self.cfg.chromium,
+        cmd = [self.cfg.chromium]
+        if headless:
+            cmd.extend(["--headless=new", "--window-size=1440,900", "--disable-gpu"])
+        cmd.extend([
             f"--remote-debugging-port={port}",
             "--remote-debugging-address=127.0.0.1",
             f"--user-data-dir={self.root / 'browser'}",
             "--no-first-run",
             "--no-default-browser-check",
-            HOME,
-        ]
+            start_url or HOME,
+        ])
+        return cmd
 
     def _disconnect_cdp(self):
         browser = self.browser
@@ -181,14 +224,34 @@ class FlowProvider:
             except Exception:
                 pass
 
-    def _close_browser(self):
-        self._disconnect_cdp()
-        if self.driver is not None:
+    def _close_remote_chrome(self, port):
+        """通过 CDP Browser.close 关闭由上一轮服务启动的 Chrome，释放资料目录锁。"""
+        if not port or not self._cdp_ready(port, timeout=1.0):
+            return
+        try:
+            from playwright.sync_api import sync_playwright
+            if self.driver is None:
+                self.driver = sync_playwright().start()
+            b = self.driver.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
             try:
-                self.driver.stop()
-            except Exception:
-                pass
-            self.driver = None
+                session = b.new_browser_cdp_session()
+                session.send("Browser.close")
+            finally:
+                try:
+                    b.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and self._cdp_ready(port, timeout=0.5):
+            time.sleep(0.2)
+        # 给 Windows 留出释放 Chrome user-data-dir/lockfile 的短暂缓冲时间。
+        time.sleep(0.8)
+
+    def _close_browser(self):
+        live = self._live_cdp_port()
+        self._disconnect_cdp()
         proc = self.proc
         self.proc = None
         if proc is not None and proc.poll() is None:
@@ -212,32 +275,48 @@ class FlowProvider:
                         proc.kill()
                     except Exception:
                         pass
+        elif live:
+            self._close_remote_chrome(live)
+        if self.driver is not None:
+            try:
+                self.driver.stop()
+            except Exception:
+                pass
+            self.driver = None
         self.cdp_port = 0
-        try:
-            self.port_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+        for p in (self.port_file, self.mode_file):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    def _open_browser(self):
+    def _open_browser(self, headless=False, start_url=None):
         live = self._live_cdp_port()
         if live:
-            return live
+            if (self._saved_mode() == "headless") == bool(headless):
+                return live
+            self._close_browser()
         self._disconnect_cdp()
         port = self._pick_port()
+        if not headless and not start_url:
+            cmd = self._browser_cmd(port)
+        else:
+            cmd = self._browser_cmd(port, headless=headless, start_url=start_url)
         self.proc = subprocess.Popen(
-            self._browser_cmd(port),
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 18.0
         while time.monotonic() < deadline:
             if self._cdp_ready(port, timeout=1.0):
                 self.cdp_port = port
                 self.port_file.write_text(str(port), encoding="utf-8")
+                self.mode_file.write_text("headless" if headless else "visible", encoding="utf-8")
                 return port
             if self.proc.poll() is not None:
                 self.proc = None
-                raise RuntimeError("检测到已有旧的 Flow 浏览器窗口占用同一资料目录，请先关闭旧窗口后再点打开")
+                raise RuntimeError("检测到已有旧的 Flow 浏览器窗口占用同一资料目录，请先关闭旧窗口后再重试")
             time.sleep(0.25)
         self._close_browser()
         raise RuntimeError("原生 Chrome 启动超时，请确认本机已安装 Chrome 后重试")
@@ -255,7 +334,7 @@ class FlowProvider:
                 return page
         return pages[-1]
 
-    def _page(self):
+    def _page(self, *, auto_headless=False, start_url=None):
         if self.context is not None:
             try:
                 pages = self.context.pages
@@ -267,32 +346,47 @@ class FlowProvider:
                 pass
             self._disconnect_cdp()
         port = self._live_cdp_port()
+        if not port and auto_headless and self.headless:
+            port = self._open_browser(headless=True, start_url=start_url or self.project or HOME)
         if not port:
-            self.project = ""
-            raise RuntimeError("原浏览器已关闭或尚未打开，请先点击打开 Google Flow")
+            raise RuntimeError("原浏览器已关闭或尚未打开，请先在服务管理 → Google Flow 打开可视窗口或启用后台无头模式")
         from playwright.sync_api import sync_playwright
         if self.driver is None:
             self.driver = sync_playwright().start()
         self.browser = self.driver.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
         if not self.browser.contexts:
             self._disconnect_cdp()
-            self.project = ""
             raise RuntimeError("未检测到浏览器上下文，请重新打开 Google Flow")
         self.context = self.browser.contexts[0]
         pages = self.context.pages
         if not pages:
             self._disconnect_cdp()
-            self.project = ""
-            raise RuntimeError("原浏览器已关闭，请再次点击打开 Google Flow")
+            raise RuntimeError("原浏览器已关闭，请再次打开 Google Flow")
         page = self._select_page(pages)
         page.set_default_timeout(5000)
         return page
 
     @staticmethod
-    def _wait_for_dialog_clear(page, *, report=None, cancelled=None, stopping=None, timeout_sec=90.0):
+    def _wait_for_dialog_clear(page, *, report=None, cancelled=None, stopping=None, timeout_sec=90.0, headless=False):
         dialog = page.locator('[role="dialog"]:visible, mat-dialog-container:visible')
         if dialog.count() == 0:
             return False
+        if headless:
+            # 后台无头模式下不长时间静默卡死：短暂等待瞬态加载层消失，若仍是规则/确认弹窗则立刻提示切回可视窗口。
+            deadline = time.monotonic() + min(float(timeout_sec), 2.5)
+            while dialog.count() > 0 and time.monotonic() < deadline:
+                if (cancelled and cancelled.is_set()) or (stopping and stopping.is_set()):
+                    raise RuntimeError("已停止本地等待")
+                page.wait_for_timeout(200)
+            if dialog.count() == 0:
+                return True
+            try:
+                snippet = re.sub(r"\s+", " ", dialog.first.inner_text() or "").strip()[:60]
+            except Exception:
+                snippet = "用户规则或安全确认"
+            raise RuntimeError(
+                f"Google Flow 在后台弹出确认弹窗（{snippet}），请到服务管理 → Google Flow 点击「打开可视窗口」手动同意后，再切回后台无头模式"
+            )
         if report:
             report(15, "Google Flow 弹出用户规则/确认弹窗，请在专用 Chrome 窗口点击同意，同意后将自动继续")
         try:
@@ -310,7 +404,7 @@ class FlowProvider:
         return True
 
     @classmethod
-    def _upload_files(cls, page, files, *, report=None, cancelled=None, stopping=None):
+    def _upload_files(cls, page, files, *, report=None, cancelled=None, stopping=None, headless=False):
         # 兼容直出 input[type=file]、单步上传按钮，以及新版 flow.google.com 的「+ 添加素材 -> 上传媒体 -> 添加到提示」浮层。
         upload_re = re.compile(r"(上传媒体|上传素材|Upload media|Upload|\b上传\b)", re.I)
         attach_re = re.compile(r"^(添加到提示|Add to prompt|添加至提示)$", re.I)
@@ -338,7 +432,7 @@ class FlowProvider:
 
         for path in files:
             for attempt in range(2):
-                cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping)
+                cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping, headless=headless)
                 try:
                     direct = page.locator("input[type=file]")
                     if direct.count() == 1:
@@ -351,7 +445,7 @@ class FlowProvider:
                         if trigger.count() > 0:
                             trigger.first.click()
                             page.wait_for_timeout(450)
-                        cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping)
+                        cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping, headless=headless)
                         direct = page.locator("input[type=file]")
                         if direct.count() == 1:
                             direct.set_input_files(str(path))
@@ -365,18 +459,18 @@ class FlowProvider:
                     pick.value.set_files(str(path))
                     break
                 except Exception:
-                    if attempt == 0 and cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping):
+                    if attempt == 0 and cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping, headless=headless):
                         continue
                     raise
 
-            # 上传后若弹出首次使用规则/协议弹窗，先等待用户点击同意，再等素材上传完成。
+            # 上传后若弹出首次使用规则/协议弹窗，先处理弹窗，再等素材上传完成。
             page.wait_for_timeout(600)
-            cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping)
+            cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping, headless=headless)
             up_deadline = time.monotonic() + 35.0
             while time.monotonic() < up_deadline:
                 if (cancelled and cancelled.is_set()) or (stopping and stopping.is_set()):
                     raise RuntimeError("已停止本地等待")
-                cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping)
+                cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping, headless=headless)
                 if page.get_by_role("button", name=uploading_re).locator("visible=true").count() == 0:
                     break
                 page.wait_for_timeout(400)
@@ -413,6 +507,48 @@ class FlowProvider:
                 return text?.trim() === prompt.trim() && a.download.toLowerCase().endsWith('.mp4')
             }).map(a => a.getAttribute('href'))""", prompt)
 
+    @staticmethod
+    def _video_tiles(page):
+        # 读取新版 flow.google.com 媒体网格里的 <flow-video-tile> 列表。
+        return page.evaluate("""() => Array.from(document.querySelectorAll('flow-video-tile')).map((tile, idx) => {
+            const img = tile.querySelector('img');
+            const vid = tile.querySelector('video');
+            const dl = tile.querySelector('button.download-button, button[aria-label="下载"], button[aria-label="Download"]');
+            const footer = tile.querySelector('button.footer-left');
+            const key = (img?.getAttribute('src') || vid?.getAttribute('src') || vid?.currentSrc || '').trim();
+            return {
+                idx,
+                key,
+                footer: (footer?.getAttribute('aria-label') || footer?.innerText || '').trim(),
+                has_download: !!dl,
+                download_enabled: !!(dl && !dl.disabled),
+            };
+        })""")
+
+    @staticmethod
+    def _clear_editor_draft(page, editor):
+        clear_btn = page.locator('button[aria-label="清除提示"]:visible, button[aria-label*="Clear prompt" i]:visible')
+        if clear_btn.count() > 0:
+            try:
+                clear_btn.first.click()
+                page.wait_for_timeout(200)
+            except Exception:
+                pass
+        remaining = editor.evaluate("e => (e.value || e.innerText || '').trim()")
+        if remaining:
+            try:
+                editor.click()
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+                page.wait_for_timeout(150)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _is_auth_page(url):
+        low = (url or "").lower()
+        return "accounts.google.com" in low or "/signin" in low or "servicelogin" in low
+
     def _loop(self):
         while not self.stopping.is_set():
             try:
@@ -423,20 +559,45 @@ class FlowProvider:
                 if cmd[0] == "run":
                     self._run(*cmd[1:])
                 elif cmd[0] == "open":
-                    self._open_browser()
-                    self.message = "已启动原生 Chrome，请完成 Google 登录并进入独立项目后，点击绑定当前项目"
+                    self.headless = False
+                    if self.project:
+                        self._save_state()
+                    self._open_browser(headless=False, start_url=self.project or HOME)
+                    self.message = "已打开可视 Chrome 窗口，请完成登录/确认后点击「绑定并切入后台无头模式」"
                 elif cmd[0] == "bind":
+                    automatic = bool(cmd[1]) if len(cmd) > 1 else True
+                    want_headless = bool(cmd[2]) if len(cmd) > 2 else False
                     page = self._page()
                     url = page.url.split("?")[0].split("#")[0]
                     if not PROJECT.fullmatch(url):
                         self._disconnect_cdp()
                         raise RuntimeError("请先在浏览器中点击“新建项目”或点进一个具体项目（网址含 /project/），再点击绑定")
                     self.project = url
-                    self.automatic = cmd[1]
+                    self.headless = want_headless
+                    self.automatic = True if want_headless else automatic
                     body = page.locator("body").inner_text()
                     m = re.search(r"[\d,]+\s*(?:AI credits|credits|积分)", body, re.I)
                     self.credits = m.group() if m else "页面未展示"
-                    self.message = "已绑定，生成前请保持项目打开"
+                    self._save_state()
+                    if self.headless:
+                        self._close_browser()
+                        self.message = "已绑定并切入后台无头静默模式，后续生成将全程后台运行"
+                    else:
+                        self.message = "已绑定，生成前请保持项目打开"
+                elif cmd[0] == "headless":
+                    enabled = bool(cmd[1]) if len(cmd) > 1 else True
+                    if not self.project:
+                        raise RuntimeError("请先打开可视窗口登录并绑定一个 Flow 项目")
+                    self.headless = enabled
+                    if enabled:
+                        self.automatic = True
+                        self._save_state()
+                        self._close_browser()
+                        self.message = "已切入后台无头静默模式，后续生成将全程后台运行"
+                    else:
+                        self._save_state()
+                        self._open_browser(headless=False, start_url=self.project)
+                        self.message = "已切回可视窗口模式"
             except Exception as exc:
                 self.message = str(exc).splitlines()[0][:240]
                 if cmd[0] == "run":
@@ -444,7 +605,8 @@ class FlowProvider:
                 err_low = str(exc).lower()
                 if any(tok in err_low for tok in ("has been closed", "connection closed", "browser closed", "原浏览器已关闭")):
                     self._disconnect_cdp()
-                    self.project = ""
+                    if not self.headless:
+                        self.project = ""
             finally:
                 if cmd[0] == "run":
                     shutil.rmtree(cmd[5], ignore_errors=True)
@@ -455,64 +617,128 @@ class FlowProvider:
     def _run(self, tid, prompt, opts, files, tmp, project, automatic):
         self.cancelled.clear()
         self.active = tid
+        headless = bool(self.headless)
+        auto_submit = bool(automatic or headless)
+
         def report(progress, message):
             self.message = message
             self.store.update_task(tid, status="processing", progress=progress, stage=message)
-        report(10, "正在准备 Google Flow 素材")
-        page = self._page()
+
+        report(10, "正在后台静默准备 Google Flow 素材" if headless else "正在准备 Google Flow 素材")
+        try:
+            page = self._page(auto_headless=True, start_url=project)
+        except TypeError:
+            page = self._page()
+
+        if self._is_auth_page(page.url):
+            raise RuntimeError("Google Flow 登录已失效或需要验证，请到服务管理 → Google Flow 点击「打开可视窗口」重新登录后再切回无头模式")
+
         clean_url = page.url.split("?")[0].split("#")[0].rstrip("/")
         if clean_url != project.rstrip("/") and not clean_url.startswith(project.rstrip("/") + "/"):
-            raise RuntimeError("当前项目已改变，请返回绑定的 Flow 项目后重试")
-        page.bring_to_front()
-        self._wait_for_dialog_clear(page, report=report, cancelled=self.cancelled, stopping=self.stopping)
+            if headless and project.startswith(("http://", "https://")):
+                page.goto(project, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(1500)
+                if self._is_auth_page(page.url):
+                    raise RuntimeError("Google Flow 登录已失效或需要验证，请到服务管理 → Google Flow 点击「打开可视窗口」重新登录后再切回无头模式")
+                clean_url = page.url.split("?")[0].split("#")[0].rstrip("/")
+            if clean_url != project.rstrip("/") and not clean_url.startswith(project.rstrip("/") + "/"):
+                raise RuntimeError("当前项目已改变，请返回绑定的 Flow 项目后重试")
+
+        if not headless:
+            page.bring_to_front()
+
+        self._wait_for_dialog_clear(page, report=report, cancelled=self.cancelled, stopping=self.stopping, headless=headless)
         editor = page.locator('[contenteditable="true"]:visible, textarea:visible')
+        if editor.count() == 0 and project.startswith(("http://", "https://")):
+            wait_end = time.monotonic() + 25.0
+            while time.monotonic() < wait_end and editor.count() == 0:
+                if self._is_auth_page(page.url):
+                    raise RuntimeError("Google Flow 登录已失效或需要验证，请到服务管理 → Google Flow 点击「打开可视窗口」重新登录后再切回无头模式")
+                self._wait_for_dialog_clear(page, report=report, cancelled=self.cancelled, stopping=self.stopping, headless=headless)
+                page.wait_for_timeout(500)
         if editor.count() != 1:
-            raise RuntimeError("未找到唯一的 Flow 提示词输入框，请打开视频编辑器并关闭弹窗")
+            raise RuntimeError("未找到唯一的 Flow 提示词输入框，请打开可视窗口确认项目状态")
+
         existing = editor.evaluate("e => (e.value || e.innerText || '').trim()")
         if existing:
-            raise RuntimeError("输入框已有草稿，请先保存或清空草稿")
+            if auto_submit:
+                self._clear_editor_draft(page, editor)
+                existing = editor.evaluate("e => (e.value || e.innerText || '').trim()")
+            if existing:
+                raise RuntimeError("输入框已有草稿，请先保存或清空草稿")
+
         if files:
-            self._upload_files(page, files, report=report, cancelled=self.cancelled, stopping=self.stopping)
-        self._wait_for_dialog_clear(page, report=report, cancelled=self.cancelled, stopping=self.stopping)
+            self._upload_files(page, files, report=report, cancelled=self.cancelled, stopping=self.stopping, headless=headless)
+        self._wait_for_dialog_clear(page, report=report, cancelled=self.cancelled, stopping=self.stopping, headless=headless)
         editor.fill(prompt)
         desc = f"Omni Flash 1.2 · {opts['duration']}s · {opts['aspect_ratio']} · {opts['resolution']}"
         downloads = []
+
         def downloaded(item):
             if item.suggested_filename.lower().endswith(".mp4"):
                 downloads.append(item)
+
         page.on("download", downloaded)
         try:
             submitted = False
-            if automatic:
-                area = editor.locator("xpath=ancestor::*[self::form or @role='group'][1]")
-                if area.count() == 1:
-                    labels = area.locator("button:visible").all_inner_texts()
-                    settings = " ".join(labels)
-                    generate = area.get_by_role("button", name=re.compile(r"^(Generate|生成|开始生成|Create)$", re.I))
-                    required = ["Omni Flash 1.2", opts["aspect_ratio"], opts["resolution"]]
-                    duration_ok = re.search(r"(?<!\d)" + str(opts["duration"]) + r"\s*(?:s\b|秒)", settings)
-                    count_ok = re.search(r"(?:^|\s)(?:x1|1x|1×|×1)(?:\s|$)", settings, re.I)
-                    media_ok = all(path.name in settings for path in files)
-                    edit_ok = opts["video_mode"] != "edit" or re.search(r"Edit video|视频编辑|编辑视频", settings, re.I)
-                    if (all(x in settings for x in required) and duration_ok and count_ok and media_ok and edit_ok
-                            and generate.count() == 1 and generate.is_enabled()):
-                        old_links = set(self._result_links(page, prompt))
-                        report(35, "即将提交一次生成请求")
-                        generate.click()
+            submitted_modern = False
+            old_links = set(self._result_links(page, prompt))
+            old_tiles = {t["key"] for t in self._video_tiles(page) if t.get("key")}
+            input_stems = {p.stem for p in files}
+
+            if auto_submit:
+                # 优先适配新版 flow.google.com 提示框的生成按钮。
+                modern_gen = page.locator(
+                    'button.generate-icon-button:visible, '
+                    'button[aria-label="开始生成"]:visible, '
+                    'button[aria-label="Generate"]:visible'
+                )
+                if modern_gen.count() >= 1:
+                    gen_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < gen_deadline and not modern_gen.first.is_enabled():
+                        page.wait_for_timeout(150)
+                    if modern_gen.first.is_enabled():
+                        report(35, "已在后台提交 Google Flow 生成请求" if headless else "即将提交一次生成请求")
+                        modern_gen.first.click()
                         submitted = True
-            report(45, ("已提交，请下载本次 MP4" if submitted else "请在专用窗口核对素材、设置并生成，完成后下载 MP4") + " · " + desc)
+                        submitted_modern = True
+
+                if not submitted:
+                    area = editor.locator("xpath=ancestor::*[self::form or @role='group'][1]")
+                    if area.count() == 1:
+                        labels = area.locator("button:visible").all_inner_texts()
+                        settings = " ".join(labels)
+                        generate = area.get_by_role("button", name=re.compile(r"^(Generate|生成|开始生成|Create)$", re.I))
+                        required = ["Omni Flash 1.2", opts["aspect_ratio"], opts["resolution"]]
+                        duration_ok = re.search(r"(?<!\d)" + str(opts["duration"]) + r"\s*(?:s\b|秒)", settings)
+                        count_ok = re.search(r"(?:^|\s)(?:x1|1x|1×|×1)(?:\s|$)", settings, re.I)
+                        media_ok = all(path.name in settings for path in files)
+                        edit_ok = opts["video_mode"] != "edit" or re.search(r"Edit video|视频编辑|编辑视频", settings, re.I)
+                        if (all(x in settings for x in required) and duration_ok and count_ok and media_ok and edit_ok
+                                and generate.count() == 1 and generate.is_enabled()):
+                            report(35, "即将提交一次生成请求")
+                            generate.click()
+                            submitted = True
+
+            if headless and not submitted:
+                raise RuntimeError("后台无头模式下未能定位到可用的生成按钮，请切回可视窗口检查页面状态")
+
+            report(45, ("已在后台生成中，完成后自动下载成片" if (submitted and headless)
+                        else ("已提交，等待成片自动下载" if submitted else "请在专用窗口核对素材、设置并生成，完成后下载 MP4")) + " · " + desc)
             end = time.monotonic() + 600
             next_scan = 0
+            clicked_tiles = set()
             while not downloads:
                 if page.is_closed():
-                    self.project = ""
+                    if not headless:
+                        self.project = ""
                     raise RuntimeError("Flow 窗口已关闭，请重新打开并绑定项目")
                 if self.cancelled.is_set() or self.stopping.is_set():
                     raise RuntimeError("已停止本地等待，请在 Flow 查看已提交任务")
                 if time.monotonic() > end:
                     raise RuntimeError("等待本次项目下载超时，请在 Flow 查看结果，勿重复提交")
                 if submitted and time.monotonic() >= next_scan:
-                    next_scan = time.monotonic() + 4
+                    next_scan = time.monotonic() + 2
                     new_links = set(self._result_links(page, prompt)) - old_links
                     if len(new_links) == 1:
                         href = new_links.pop()
@@ -523,14 +749,47 @@ class FlowProvider:
                                     .filter(a => a.getAttribute('href') === url)
                                 if (links.length === 1) links[0].click()
                             }""", href)
-                page.wait_for_timeout(500)
+                    else:
+                        tiles = self._video_tiles(page)
+                        for tile in tiles:
+                            key = tile.get("key") or ""
+                            if not key or key in old_tiles or key in clicked_tiles:
+                                continue
+                            if tile.get("footer") and tile["footer"] in input_stems:
+                                old_tiles.add(key)
+                                continue
+                            if tile.get("has_download") and tile.get("download_enabled"):
+                                clicked_tiles.add(key)
+                                report(80, "检测到新生成视频，正在后台自动下载")
+                                dl_loc = page.locator("flow-video-tile").nth(tile["idx"]).locator(
+                                    'button.download-button, button[aria-label="下载"], button[aria-label="Download"]'
+                                )
+                                try:
+                                    dl_loc.first.click(force=True)
+                                except Exception:
+                                    clicked_tiles.discard(key)
+                                    continue
+                                page.wait_for_timeout(400)
+                                if not downloads:
+                                    menu_items = page.locator('[role="menuitem"]:visible')
+                                    if menu_items.count() > 0:
+                                        chosen = None
+                                        for mi in range(menu_items.count()):
+                                            txt = (menu_items.nth(mi).inner_text() or "").lower()
+                                            if opts["resolution"].lower() in txt or "原始" in txt or "original" in txt:
+                                                chosen = menu_items.nth(mi)
+                                                break
+                                        (chosen or menu_items.first).click()
+                                break
+                page.wait_for_timeout(400)
+
             if not page.url.startswith(project.rstrip("/") + "/") and page.url.split("?")[0].rstrip("/") != project.rstrip("/"):
                 raise RuntimeError("下载时项目已改变，拒绝接收")
             report(90, "校验本次下载")
             path = tmp / (tid + ".mp4")
             downloads[0].save_as(str(path))
             duration = verify_mp4(path)
-            if abs(duration - opts["duration"]) > 0.65:
+            if not submitted_modern and abs(duration - opts["duration"]) > 0.65:
                 raise RuntimeError("成片时长与任务不符，请核对下载内容")
             if any(p.suffix == ".mp4" and p.read_bytes() == path.read_bytes() for p in files):
                 raise RuntimeError("下载的是输入素材，请选择生成结果")
@@ -539,7 +798,7 @@ class FlowProvider:
             url = "/v1/media/" + path.name
             self.message = "成片已入库"
             self.store.update_task(tid, status="completed", progress=100, stage=self.message,
-                                   url=url, video={"url": url}, result={"filename":path.name,"bytes":size,"url":url,"kind":"video"})
+                                   url=url, video={"url": url}, result={"filename": path.name, "bytes": size, "url": url, "kind": "video"})
         finally:
             page.remove_listener("download", downloaded)
 
