@@ -501,6 +501,47 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(res["plan"]["motion_ids"], picked_m)
             self.assertIn("正面固定平视机位", res["assistant_message"]["video_breakdown_zh"])
 
+    def test_flow_upload_via_two_step_popover_menu(self):
+        from playwright.sync_api import sync_playwright
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root, sync_playwright() as pw:
+            tmp = Path(root)
+            f1 = tmp / "参考图1.jpg"
+            f2 = tmp / "参考图2.jpg"
+            f1.write_bytes(b"\xff\xd8\xff\xe0img1")
+            f2.write_bytes(b"\xff\xd8\xff\xe0img2")
+            browser = pw.chromium.launch(executable_path=app.CFG.chromium, headless=True)
+            page = browser.new_page()
+            html = """
+            <div role="textbox" aria-label="您希望创作什么？" contenteditable="true" class="ProseMirror"></div>
+            <button type="button" class="add-menu-trigger" aria-label="在提示框中添加素材" aria-haspopup="true">add</button>
+            <div id="overlay" style="display:none">
+              <button type="button" class="sidebar-upload-btn">upload 上传媒体</button>
+            </div>
+            <div id="uploaded"></div>
+            <script>
+              const trig = document.querySelector('.add-menu-trigger');
+              const ov = document.getElementById('overlay');
+              const up = document.querySelector('.sidebar-upload-btn');
+              window._uploadedNames = [];
+              trig.addEventListener('click', () => { ov.style.display = 'block'; });
+              up.addEventListener('click', () => {
+                const inp = document.createElement('input');
+                inp.type = 'file';
+                inp.onchange = () => {
+                  window._uploadedNames.push(inp.files[0]?.name || '');
+                  ov.style.display = 'none';
+                };
+                inp.click();
+              });
+            </script>
+            """
+            page.set_content(html)
+            app.FlowProvider._upload_files(page, [f1, f2])
+            names = page.evaluate("window._uploadedNames")
+            self.assertEqual(names, ["参考图1.jpg", "参考图2.jpg"])
+            browser.close()
+
+
 
 
 

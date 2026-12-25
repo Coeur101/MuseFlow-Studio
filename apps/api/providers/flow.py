@@ -289,6 +289,64 @@ class FlowProvider:
         return page
 
     @staticmethod
+    def _upload_files(page, files):
+        # 兼容直出 input[type=file]、单步上传按钮，以及新版 flow.google.com 的「+ 添加素材 -> 上传媒体」两步浮层。
+        upload_re = re.compile(r"(上传媒体|上传素材|Upload media|Upload|\b上传\b)", re.I)
+        trigger_sel = (
+            'button.add-menu-trigger, '
+            'button[aria-label*="添加素材"], '
+            'button[aria-label*="Add media"], '
+            'button[aria-label*="Add to prompt"]'
+        )
+
+        def find_visible_upload():
+            btn = page.locator("button.sidebar-upload-btn:visible")
+            if btn.count() > 0:
+                return btn.first
+            btn2 = page.get_by_role("button", name=upload_re)
+            for idx in range(btn2.count()):
+                cand = btn2.nth(idx)
+                try:
+                    if cand.is_visible():
+                        return cand
+                except Exception:
+                    continue
+            return None
+
+        for path in files:
+            direct = page.locator("input[type=file]")
+            if direct.count() == 1:
+                direct.set_input_files(str(path))
+                page.wait_for_timeout(1200)
+                continue
+            target_btn = find_visible_upload()
+            if target_btn is None:
+                trigger = page.locator(trigger_sel)
+                if trigger.count() > 0:
+                    trigger.first.click()
+                    page.wait_for_timeout(450)
+                direct = page.locator("input[type=file]")
+                if direct.count() == 1:
+                    direct.set_input_files(str(path))
+                    page.wait_for_timeout(1200)
+                    continue
+                target_btn = find_visible_upload()
+            if target_btn is None:
+                raise RuntimeError("未找到 Google Flow 上传媒体按钮，请确认项目编辑栏已打开")
+            with page.expect_file_chooser(timeout=8000) as pick:
+                target_btn.click()
+            pick.value.set_files(str(path))
+            page.wait_for_timeout(1500)
+
+        # 若素材浮层仍展开，主动按 Escape 收起以免遮挡提示词输入框。
+        if page.locator("button.sidebar-upload-btn:visible, .cdk-overlay-backdrop:visible").count() > 0:
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(250)
+            except Exception:
+                pass
+
+    @staticmethod
     def _result_links(page, prompt):
         # 只接受带完整提示词和下载地址的成片卡片，避免下载历史视频。
         return page.evaluate("""prompt => Array.from(document.querySelectorAll('a[download][href]'))
@@ -356,17 +414,7 @@ class FlowProvider:
         if existing:
             raise RuntimeError("输入框已有草稿，请先保存或清空草稿")
         if files:
-            upload = page.locator('input[type=file]')
-            if upload.count() == 1:
-                for path in files:
-                    upload.set_input_files(str(path))
-                    page.wait_for_timeout(1000)
-            else:
-                for path in files:
-                    with page.expect_file_chooser() as pick:
-                        page.get_by_role("button", name=re.compile(r"^(Upload|上传|Upload media|上传素材)$", re.I)).first.click()
-                    pick.value.set_files(str(path))
-                    page.wait_for_timeout(1000)
+            self._upload_files(page, files)
         editor.fill(prompt)
         desc = f"Omni Flash 1.2 · {opts['duration']}s · {opts['aspect_ratio']} · {opts['resolution']}"
         downloads = []
@@ -381,7 +429,7 @@ class FlowProvider:
                 if area.count() == 1:
                     labels = area.locator("button:visible").all_inner_texts()
                     settings = " ".join(labels)
-                    generate = area.get_by_role("button", name=re.compile(r"^(Generate|生成|Create)$", re.I))
+                    generate = area.get_by_role("button", name=re.compile(r"^(Generate|生成|开始生成|Create)$", re.I))
                     required = ["Omni Flash 1.2", opts["aspect_ratio"], opts["resolution"]]
                     duration_ok = re.search(r"(?<!\d)" + str(opts["duration"]) + r"\s*(?:s\b|秒)", settings)
                     count_ok = re.search(r"(?:^|\s)(?:x1|1x|1×|×1)(?:\s|$)", settings, re.I)
