@@ -89,14 +89,15 @@ def run(payload: dict, config: dict, ctx: dict) -> dict:
         cursor = end_t
 
     header_parts = [
-        "COMPOSED DYNAMIC EXPRESSION & PERFORMANCE TIMELINE (Anti-Stiffness Kinetic Choreography — strictly follow every second):"
+        "DYNAMIC EXPRESSION & ACTION REFERENCE GUIDE (Human Biomechanics & Aesthetic Inspiration Only — NOT rigid 1:1 replication; prioritize natural effortless human motion, relaxed anatomy, and authentic everyday aesthetics over hitting every cue mechanically):"
     ]
     if enforce_anatomy_only:
         header_parts.append(
-            "CRITICAL ANTI-FREEZE RULE: Static reference images (@Image1/@Image2) define ONLY her facial bone structure, "
-            "eye shape, teeth alignment, and smile anatomy—NEVER freeze or hold her face in the static pose of any photo! "
-            "Every second MUST have continuous organic living micro-motion: spontaneous natural blinks every 2–3s, "
-            "micro cheek-and-eyelid elasticity, subtle collarbone breathing, loose hair inertia, and smooth easing between beats."
+            "CRITICAL ANTI-STIFFNESS & NATURAL HUMAN PRINCIPLE: Static reference images (@Image1/@Image2) and action/pose library items "
+            "exist ONLY as visual references to keep facial anatomy, styling taste, and body rhythm grounded in natural human aesthetics—"
+            "NEVER freeze her face into a still photo and NEVER force stiff, exaggerated, or unnatural joint/body poses! "
+            "Let movement flow with authentic human biomechanics: spontaneous natural blinks every 2–3s, soft cheek-and-eyelid elasticity, "
+            "relaxed shoulders, subtle collarbone breathing, loose hair inertia, and organic transitions—freely soften or blend any cue that would feel robotic."
         )
     if driver_item:
         header_parts.append(

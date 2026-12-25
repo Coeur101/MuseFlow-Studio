@@ -249,5 +249,71 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(card_muse["data"]["video_resolution"], "360p")
             self.assertFalse(card_muse["data"]["auto_cloud_recover"])
 
+    def test_costume_pose_motion_references_are_soft_human_guidance(self):
+        from core import gemini_cli
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "expression_motion_plugin",
+            ROOT / "apps/workflow/plugins/expression_motion_plugin.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        syn = mod.run(
+            {
+                "items": [{"id": "m1", "name": "自然微笑", "duration_sec": 3.0, "muscle_cue_en": "soft natural smile", "hand_cue_en": "relaxed hand sway"}],
+                "duration": 8,
+                "vivacity_level": "natural",
+            },
+            {"insert_breathing_bridges": True, "enforce_anatomy_only_image_rule": True},
+            {},
+        )
+        block = syn["prompt_block_en"]
+        self.assertNotIn("strictly follow every second", block)
+        self.assertIn("reference", block.lower())
+        self.assertIn("biomechanics", block.lower())
+
+        captured = {}
+        def fake_cli(**kwargs):
+            captured["prompt"] = kwargs["prompt_text"]
+            return '{"type_breakdown_zh":"t","choreography_zh":"c","captions_detected":"无","final_prompt":"ok"}', {"cli_kind": "agy"}
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
+            d = Path(root)
+            face = d / "face.jpg"
+            cos = d / "cos.jpg"
+            pose = d / "pose.jpg"
+            for p in (face, cos, pose):
+                p.write_bytes(b"\xff\xd8\xff\xe0img")
+            with patch.object(gemini_cli, "_run_cli_headless", side_effect=fake_cli):
+                gemini_cli.write_muse_prompt_with_gemini(
+                    cli_bin="agy",
+                    model="",
+                    ref_sheet_path=None,
+                    face_model_path=face,
+                    character_desc="natural woman",
+                    character_layout="single_portrait",
+                    outfit_text="knit sweater",
+                    background_text="bright room",
+                    makeup_text="light makeup",
+                    duration=8,
+                    aspect_ratio="9:16",
+                    active_pitfalls=[],
+                    generation_mode="similar_type",
+                    costume_ref_path=cos,
+                    costume_ref_label="针织裙",
+                    pose_ref_path=pose,
+                    pose_ref_label="可爱站姿",
+                    expression_motion_timeline=block,
+                )
+        mp = captured["prompt"]
+        self.assertNotIn("THIS exact outfit", mp)
+        self.assertNotIn("EXACT outfit silhouette", mp)
+        self.assertNotIn("exact starting body silhouette", mp)
+        self.assertNotIn("Mandatory Synthesized Expression-Action", mp)
+        self.assertIn("NOT rigid 1:1", mp)
+        self.assertIn("human biomechanics", mp.lower())
+
+
 
 

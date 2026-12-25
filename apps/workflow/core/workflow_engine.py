@@ -917,7 +917,7 @@ class WorkflowEngine:
                     "layout_type": face_in.get("layout_type", "four_panel"),
                 },
                 outfit_text=(
-                    f"Dress @Image1 in the EXACT outfit shown in {costume_img_tag} ({costume_ref_label or outfit}); copy ONLY the clothing from {costume_img_tag}."
+                    f"Use {costume_img_tag} ({costume_ref_label or outfit}) as a soft wardrobe aesthetic and styling reference (natural color harmony, wearable silhouette, organic fabric drape—NOT rigid 1:1 cloning); adapt naturally to @Image1's real human body and NEVER copy any mannequin, face, or backdrop."
                     if costume_img_tag
                     else (outfit or "Change her outfit completely to a sweet-chic K-pop dance look.")
                 ),
@@ -926,7 +926,7 @@ class WorkflowEngine:
                 choreography_text="\n".join(
                     x
                     for x in (
-                        f"Opening/Key Pose Guidance: {pose_ref_label}" if pose_ref_label and gen_mode == "similar_type" else "",
+                        f"Loose Pose & Human-Aesthetic Reference (inspiration only, NOT rigid 1:1 pose copying; keep natural human biomechanics and relaxed fluidity): {pose_ref_label}" if pose_ref_label and gen_mode == "similar_type" else "",
                         motion_prompt_en,
                         expression,
                         action,

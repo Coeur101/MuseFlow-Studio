@@ -905,12 +905,12 @@ Produce a JSON object matching the required output schema with:
      * De-Stiffening & Living Micro-Dynamics (CRITICAL — avoid stiff ID-photo face): {natural_vivacity_rule}
    - Section 2 (Anti-Collage): {layout_rule} Explicitly state not to use any turnaround or reference sheet as frame 0.
    - Section 3 (Format & Cleanliness): Format: {aspect_ratio}, {duration} seconds, 720p, synchronized audio track, and 'Remove all on-screen text, Chinese captions, subtitles, UI overlays, and watermarks completely.'
-   - Section 4 (Genre-Adapted Styling & Setting — Distinct from Reference):
-       * Outfit: {outfit}
+   - Section 4 (Genre-Adapted Styling & Setting — Grounded in Natural Human Aesthetics):
+       * Outfit (soft wardrobe aesthetic reference only, NOT rigid 1:1 cloning; ensure natural real-world wearability, fabric drape, and human-flattering taste): {outfit}
        * Background & Lighting: {background}
        * Makeup Nuance (without changing bone structure): {makeup}
        * Expression Direction (organic, relaxed, strictly using @Image1's own face/teeth/smile): {expression}
-   - Section 5 (Original Same-Genre Choreography & Shot Script): timestamped second-by-second NEW original gestures, poses, camera framing, rhythmic transitions, and cute audience interactions inspired by the decomposed genre (ZERO 1:1 pose copying). Highlight these requested moves/hooks: {action}
+   - Section 5 (Original Same-Genre Choreography & Shot Script — Natural Human Biomechanics First): timestamped second-by-second NEW original gestures, poses, camera framing, rhythmic transitions, and cute audience interactions inspired by the decomposed genre (ZERO 1:1 pose copying; treat any pose/action library cues as loose human-motion references only—never stiff, robotic, or deviating from authentic human anatomy and natural aesthetics). Highlight these requested moves/hooks as organic inspiration: {action}
    - Section 6 (Authentic Douyin Smartphone Quality Hard Constraint): MUST include genuine Douyin beauty-filter front-camera smartphone footage with soft natural brightening, fine shadow grain and faint chroma noise, natural motion smear and brief micro-defocus during fast motion, subtle focus breathing, slight auto-exposure and white-balance drift, mobile noise-reduction smoothing, and authentic Douyin platform compression texture — never a sterile overly clean HD AI render.
    - Section 7 (Original Same-Genre Audio & Beat Sync): describe an upbeat, catchy dance track style & punchy rhythm matching the decomposed viral genre tightly synced to every move and beat hit.
 
@@ -1026,14 +1026,14 @@ def write_muse_prompt_with_gemini(
             dst_cos = work / f"costume_ref_{costume_img_num}.jpg"
             shutil.copy2(costume_ref_path, dst_cos)
             file_instructions.append(
-                f"{seq}. Visual Costume Reference uploaded as {costume_img_tag} ({costume_ref_label or 'selected costume'} — dress @Image1 in THIS exact outfit design/color/fabric, ignore any mannequin/face/background in {costume_img_tag}): `{dst_cos}`"
+                f"{seq}. Visual Costume Aesthetic Reference uploaded as {costume_img_tag} ({costume_ref_label or 'selected costume'} — use as styling/color/silhouette inspiration so the outfit stays grounded in natural real-world human aesthetics, NOT rigid 1:1 pixel cloning; adapt fit and fabric drape organically to @Image1's real body and ignore any mannequin/face/background in {costume_img_tag}): `{dst_cos}`"
             )
             seq += 1
         if pose_ref_path and pose_ref_path.exists():
             dst_pose = work / "pose_ref_guide.jpg"
             shutil.copy2(pose_ref_path, dst_pose)
             file_instructions.append(
-                f"{seq}. Visual Pose & Framing Reference ({pose_ref_label or 'selected pose'} — FOR YOUR CHOREOGRAPHY/CAMERA-ANGLE TRANSLATION ONLY, NOT uploaded to Muse; never mention mannequin/3D clay figure): `{dst_pose}`"
+                f"{seq}. Visual Pose & Framing Aesthetic Reference ({pose_ref_label or 'selected pose'} — LOOSE HUMAN-MOTION & FRAMING INSPIRATION ONLY, NOT uploaded to Muse and NOT 1:1 pose copying; keep every gesture grounded in natural human biomechanics without stiffness or mannequin-like posture): `{dst_pose}`"
             )
             seq += 1
         if expression_sheet_path and expression_sheet_path.exists():
@@ -1081,16 +1081,18 @@ def write_muse_prompt_with_gemini(
         effective_outfit = outfit_text
         if costume_img_tag:
             effective_outfit = (
-                f"Dress @Image1 in the EXACT outfit silhouette, fabric texture, color palette, and styling details "
-                f"shown in {costume_img_tag} ({costume_ref_label or outfit_text}); copy ONLY the clothing from "
-                f"{costume_img_tag} and NEVER copy any mannequin, face, or studio backdrop from {costume_img_tag}."
+                f"Use {costume_img_tag} ({costume_ref_label or outfit_text}) as a wardrobe aesthetic and styling reference "
+                f"(overall silhouette vibe, tasteful color harmony, natural wearable fabric drape—NOT rigid 1:1 cloning). "
+                f"Adapt the fit, folds, and natural motion organically to @Image1's real human body and authentic everyday aesthetics; "
+                f"NEVER copy any mannequin, face, stiff pose, or studio backdrop from {costume_img_tag}."
             )
         effective_action = act_val
         if pose_ref_path and pose_ref_path.exists() and generation_mode == "similar_type":
             effective_action = (
-                f"Incorporate the exact starting body silhouette, stance, and camera perspective observed in "
-                f"`pose_ref_guide.jpg` ({pose_ref_label or 'selected pose'}) as a natural real-life opening/key pose "
-                f"(rendered with realistic human motion, NEVER a static mannequin), blended seamlessly with: {act_val}"
+                f"Draw loose framing, posture-rhythm, and human-aesthetic inspiration from `pose_ref_guide.jpg` "
+                f"({pose_ref_label or 'selected pose'})—NOT rigid 1:1 pose copying and NEVER holding a static mannequin stance. "
+                f"Prioritize natural human biomechanics (relaxed shoulders, organic weight shift, fluid joint inertia, authentic breathing) "
+                f"so movement never feels stiff or unnatural, blending organically with: {act_val}"
             )
         body_prompt = _render_system_template(
             raw_tpl,
@@ -1114,7 +1116,7 @@ def write_muse_prompt_with_gemini(
         extra_blocks = []
         if expression_motion_timeline.strip():
             extra_blocks.append(
-                "Mandatory Synthesized Expression-Action Performance Timeline (incorporate every timestamped micro-expression beat smoothly into Section 5 to eliminate any static-image stiffness):\n"
+                "Expression-Action Rhythm & Human-Biomechanics Reference (treat as natural inspiration—NOT rigid 1:1 imitation or a robotic checklist; keep every transition effortless, relaxed, and grounded in authentic human anatomy and aesthetics, softening or blending any beat that would feel stiff or forced):\n"
                 + expression_motion_timeline.strip()
             )
         if motion_driver_label.strip() and generation_mode == "similar_type":
