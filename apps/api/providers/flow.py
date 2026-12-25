@@ -1,13 +1,16 @@
 """Google Flow 专用浏览器。所有页面操作在同一个工作线程中串行执行。"""
 import base64
 import json
+import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -77,7 +80,9 @@ class FlowProvider:
         self.root.mkdir(exist_ok=True)
         self.queue = queue.Queue(maxsize=24)
         self.lock = threading.Lock()
-        self.thread = self.context = self.driver = None
+        self.thread = self.context = self.driver = self.browser = self.proc = None
+        self.cdp_port = 0
+        self.port_file = self.root / "cdp_port.txt"
         self.active = ""
         self.message = "请打开专用浏览器，登录后进入一个独立的 Flow 项目"
         self.credits = ""
@@ -119,20 +124,165 @@ class FlowProvider:
                 self.store.update_task(task["id"], status="failed", error="未能加入 Flow 队列")
             raise
 
+    @staticmethod
+    def _pick_port():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    @staticmethod
+    def _cdp_ready(port, timeout=1.0):
+        if not port:
+            return False
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(f"http://127.0.0.1:{port}/json/version", timeout=timeout) as resp:
+                data = json.load(resp)
+                return bool(data.get("webSocketDebuggerUrl"))
+        except Exception:
+            return False
+
+    def _saved_port(self):
+        try:
+            return int(self.port_file.read_text(encoding="utf-8").strip())
+        except Exception:
+            return 0
+
+    def _live_cdp_port(self):
+        if self.cdp_port and self._cdp_ready(self.cdp_port):
+            return self.cdp_port
+        saved = self._saved_port()
+        if saved and self._cdp_ready(saved):
+            self.cdp_port = saved
+            return saved
+        return 0
+
+    def _browser_cmd(self, port):
+        # 直接启动原生 Chrome，不附加 Playwright 自动化参数，避免 Google 登录提示不安全。
+        return [
+            self.cfg.chromium,
+            f"--remote-debugging-port={port}",
+            "--remote-debugging-address=127.0.0.1",
+            f"--user-data-dir={self.root / 'browser'}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            HOME,
+        ]
+
+    def _disconnect_cdp(self):
+        browser = self.browser
+        self.browser = None
+        self.context = None
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+    def _close_browser(self):
+        self._disconnect_cdp()
+        if self.driver is not None:
+            try:
+                self.driver.stop()
+            except Exception:
+                pass
+            self.driver = None
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.poll() is None:
+            if os.name == "nt":
+                # Windows 下终止整个 Chrome 进程树，避免子进程残留并占用用户资料目录锁。
+                try:
+                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                   capture_output=True, timeout=5)
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        self.cdp_port = 0
+        try:
+            self.port_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _open_browser(self):
+        live = self._live_cdp_port()
+        if live:
+            return live
+        self._disconnect_cdp()
+        port = self._pick_port()
+        self.proc = subprocess.Popen(
+            self._browser_cmd(port),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if self._cdp_ready(port, timeout=1.0):
+                self.cdp_port = port
+                self.port_file.write_text(str(port), encoding="utf-8")
+                return port
+            if self.proc.poll() is not None:
+                self.proc = None
+                raise RuntimeError("检测到已有旧的 Flow 浏览器窗口占用同一资料目录，请先关闭旧窗口后再点打开")
+            time.sleep(0.25)
+        self._close_browser()
+        raise RuntimeError("原生 Chrome 启动超时，请确认本机已安装 Chrome 后重试")
+
+    def _select_page(self, pages):
+        if self.project:
+            target = self.project.rstrip("/")
+            for page in reversed(pages):
+                clean = page.url.split("?")[0].split("#")[0].rstrip("/")
+                if clean == target or page.url.startswith(target + "/"):
+                    return page
+        for page in reversed(pages):
+            clean = page.url.split("?")[0].split("#")[0]
+            if PROJECT.fullmatch(clean):
+                return page
+        return pages[-1]
+
     def _page(self):
-        if self.context is None:
-            from playwright.sync_api import sync_playwright
-            if self.driver is None:
-                self.driver = sync_playwright().start()
-            self.context = self.driver.chromium.launch_persistent_context(
-                str(self.root / "browser"), headless=False, executable_path=self.cfg.chromium,
-                accept_downloads=True, no_viewport=True)
+        if self.context is not None:
+            try:
+                pages = self.context.pages
+                if pages:
+                    page = self._select_page(pages)
+                    page.set_default_timeout(5000)
+                    return page
+            except Exception:
+                pass
+            self._disconnect_cdp()
+        port = self._live_cdp_port()
+        if not port:
+            self.project = ""
+            raise RuntimeError("原浏览器已关闭或尚未打开，请先点击打开 Google Flow")
+        from playwright.sync_api import sync_playwright
+        if self.driver is None:
+            self.driver = sync_playwright().start()
+        self.browser = self.driver.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        if not self.browser.contexts:
+            self._disconnect_cdp()
+            self.project = ""
+            raise RuntimeError("未检测到浏览器上下文，请重新打开 Google Flow")
+        self.context = self.browser.contexts[0]
         pages = self.context.pages
         if not pages:
-            self.context = None
+            self._disconnect_cdp()
             self.project = ""
             raise RuntimeError("原浏览器已关闭，请再次点击打开 Google Flow")
-        page = pages[-1]
+        page = self._select_page(pages)
         page.set_default_timeout(5000)
         return page
 
@@ -157,15 +307,13 @@ class FlowProvider:
                 if cmd[0] == "run":
                     self._run(*cmd[1:])
                 elif cmd[0] == "open":
-                    page = self._page()
-                    if not PROJECT.fullmatch(page.url):
-                        page.goto(HOME, wait_until="domcontentloaded", timeout=45000)
-                    page.bring_to_front()
-                    self.message = "登录并进入独立项目后，点击绑定当前项目"
+                    self._open_browser()
+                    self.message = "已启动原生 Chrome，请完成 Google 登录并进入独立项目后，点击绑定当前项目"
                 elif cmd[0] == "bind":
                     page = self._page()
                     url = page.url.split("?")[0].split("#")[0]
                     if not PROJECT.fullmatch(url):
+                        self._disconnect_cdp()
                         raise RuntimeError("请先进入 Google Flow 项目首页，再绑定")
                     self.project = url
                     self.automatic = cmd[1]
@@ -177,18 +325,15 @@ class FlowProvider:
                 self.message = str(exc).splitlines()[0][:240]
                 if cmd[0] == "run":
                     self.store.update_task(cmd[1], status="failed", error=self.message)
-                if "closed" in str(exc).lower():
-                    self.context = None
+                if "closed" in str(exc).lower() or "target" in str(exc).lower():
+                    self._disconnect_cdp()
                     self.project = ""
             finally:
                 if cmd[0] == "run":
                     shutil.rmtree(cmd[5], ignore_errors=True)
                     self.active = ""
                 self.queue.task_done()
-        if self.context:
-            self.context.close()
-        if self.driver:
-            self.driver.stop()
+        self._close_browser()
 
     def _run(self, tid, prompt, opts, files, tmp, project, automatic):
         self.cancelled.clear()

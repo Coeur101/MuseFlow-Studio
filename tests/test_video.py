@@ -142,3 +142,43 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(Path(app.get_video_content(created["id"]).path).read_bytes(),video.read_bytes())
             browser.close()
 
+    def test_flow_browser_cmd_avoids_automation_flags(self):
+        from config import Config
+        with tempfile.TemporaryDirectory() as root:
+            cfg = Config(base_dir=root)
+            cfg.ensure_dirs()
+            service = app.FlowProvider(cfg, app.store)
+            cmd = service._browser_cmd(19999)
+            self.assertEqual(cmd[0], cfg.chromium)
+            self.assertIn("--remote-debugging-port=19999", cmd)
+            self.assertIn("--remote-debugging-address=127.0.0.1", cmd)
+            self.assertIn(f"--user-data-dir={service.root / 'browser'}", cmd)
+            self.assertEqual(cmd[-1], "https://labs.google/fx/tools/flow")
+            for forbidden in ("--enable-automation", "--remote-debugging-pipe", "--no-sandbox", "--disable-sync", "--disable-extensions"):
+                self.assertNotIn(forbidden, cmd)
+
+    def test_flow_native_browser_open_and_lazy_cdp(self):
+        from config import Config
+        with tempfile.TemporaryDirectory() as root:
+            cfg = Config(base_dir=root)
+            cfg.ensure_dirs()
+            service = app.FlowProvider(cfg, app.store)
+            orig_cmd = service._browser_cmd
+            service._browser_cmd = lambda port: [orig_cmd(port)[0], "--headless=new", *orig_cmd(port)[1:-1], "about:blank"]
+            try:
+                service._open_browser()
+                self.assertIsNotNone(service.proc)
+                self.assertIsNone(service.proc.poll())
+                # 登录阶段不得挂载 Playwright，避免触发 Google 不安全浏览器检测。
+                self.assertIsNone(service.browser)
+                self.assertIsNone(service.driver)
+                page = service._page()
+                self.assertIsNotNone(service.browser)
+                self.assertFalse(page.evaluate("navigator.webdriver"))
+            finally:
+                service._close_browser()
+                if service.proc and service.proc.poll() is None:
+                    service.proc.terminate()
+                    service.proc.wait(timeout=5)
+
+
