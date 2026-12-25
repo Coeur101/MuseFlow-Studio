@@ -187,4 +187,67 @@ class VideoTests(unittest.TestCase):
                 service._close_browser()
                 self.assertIsNone(service.proc)
 
+    def test_director_chat_preserves_google_flow_and_waits_before_launch(self):
+        from core.chat_director import WorkflowChatDirector
+        from core.preset_store import PresetStore
+        from core.pose_gallery import PoseGalleryStore
+        from core.expression_motion_store import ExpressionMotionStore
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
+            d = Path(root)
+            face = d / "face.jpg"
+            face.write_bytes(b"\xff\xd8\xff\xe0test")
+            chars = [{"id": "char_1", "name": "测试人模", "path": str(face), "preview_url": "/face.jpg", "expression_tiles": []}]
+            presets = PresetStore(d)
+            pose_gallery = PoseGalleryStore(d)
+            motions = ExpressionMotionStore(d, lambda p: p)
+            gacha = GachaBatchEngine(
+                data_dir=d,
+                outputs_dir=d / "outputs",
+                presets=presets,
+                pose_gallery=pose_gallery,
+                expression_motions=motions,
+                get_workflow_engine_fn=lambda: Mock(),
+                list_characters_fn=lambda: chars,
+                load_state_fn=lambda: {"candidates": []},
+                load_settings_fn=lambda: {"gemini_cli_bin": "agy", "gemini_model": ""},
+                path_to_web_url_fn=lambda p: p,
+            )
+            director = WorkflowChatDirector(
+                data_dir=d,
+                pose_gallery=pose_gallery,
+                get_gacha_engine_fn=lambda: gacha,
+                list_characters_fn=lambda: chars,
+                load_state_fn=lambda: {"candidates": []},
+                load_settings_fn=lambda: {"gemini_cli_bin": "agy", "gemini_model": ""},
+                expression_motions=motions,
+            )
+            res = director.chat({
+                "message": "按甜妹居家手势舞做同类二创，抽 2 张",
+                "character_id": "char_1",
+                "video_model": OMNI,
+                "video_resolution": "360p",
+            })
+            # 默认先创建工作流供确认，不直接启动视频生成
+            self.assertIsNone(res["batch"])
+            wf = res["workflow"]
+            self.assertIsNotNone(wf)
+            self.assertEqual(res["plan"]["video_model"], OMNI)
+            self.assertEqual(res["plan"]["video_resolution"], "360p")
+            n_muse = next(n for n in wf["nodes"] if n["type"] == "muse_generate")
+            self.assertEqual(n_muse["data"]["video_model"], OMNI)
+            self.assertEqual(n_muse["data"]["video_resolution"], "360p")
+            self.assertFalse(n_muse["data"]["auto_cloud_recover"])
+            # 确认后基于工作流启动抽卡时，Google Flow 模型参数完整透传到每张卡节点
+            with patch.object(gacha, "_run_batch_thread"):
+                batch = gacha.start_batch_from_workflow(
+                    wf["id"], count=1, video_model=OMNI, video_resolution="360p", dry_run=True
+                )
+            self.assertEqual(batch["video_model"], OMNI)
+            self.assertEqual(batch["video_resolution"], "360p")
+            card_muse = next(n for n in batch["cards"][0]["nodes"] if n["type"] == "muse_generate")
+            self.assertEqual(card_muse["data"]["video_model"], OMNI)
+            self.assertEqual(card_muse["data"]["video_resolution"], "360p")
+            self.assertFalse(card_muse["data"]["auto_cloud_recover"])
+
+
 
