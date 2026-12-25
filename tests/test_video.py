@@ -1,0 +1,144 @@
+"""所有生成请求使用本地替身。浏览器测试拦截整个网络，不使用真实账号。"""
+import asyncio
+import time
+import base64
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT/"apps/api"), str(ROOT/"apps/workflow")]
+STATE = tempfile.TemporaryDirectory()
+os.environ.update(MUSE2API_HOME=STATE.name, MUSE2API_PROFILE_ROOT=STATE.name, MUSE2API_KEY="test-only")
+import app
+from core.muse_client import Muse2APIClient, MUSE, OMNI, video_options
+from core.workflow_engine import WorkflowEngine
+from core.gacha_engine import GachaBatchEngine
+from providers.flow import prepare
+from fastapi import HTTPException
+
+
+class VideoTests(unittest.TestCase):
+    def test_unsupported_model_and_unbound_project(self):
+        for model, expected in (("invalid",422),(OMNI,409)):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(app.create_video(app.VideoRequest(model=model, prompt="测试")))
+            self.assertEqual(ctx.exception.status_code, expected)
+
+    def test_legacy_muse(self):
+        with patch.object(app, "_run_generation", return_value=({"filename":"a.mp4","size":56,"kind":"video"},"test")), \
+             patch.object(app, "media_url", return_value="/v1/media/a.mp4"):
+            created = asyncio.run(app.create_video(app.VideoRequest(model=MUSE, prompt="测试")))
+            for _ in range(120):
+                task = app.get_video(created["id"])
+                if task["status"] in ("completed","failed"):
+                    break
+                time.sleep(.05)
+            self.assertEqual((task["provider"],task["status"]), ("muse","completed"), task.get("error"))
+
+    def test_invalid_flow(self):
+        for kw in ({"duration":16},{"aspect_ratio":"1:1"},{"video_mode":"edit"},{"images":["file:///local"]},{"resolution":"4k"}):
+            with self.assertRaises(HTTPException):
+                prepare(app.VideoRequest(model=OMNI,prompt="测试",**kw),Path(STATE.name))
+
+    def test_edit_keeps_order(self):
+        files = ["data:image/png;base64," + base64.b64encode(x).decode() for x in (b"portrait",b"costume")]
+        req = app.VideoRequest(model=OMNI, prompt="测试", duration=15, video_mode="edit",
+                               videos=["data:video/mp4;base64,bW90aW9u"], images=files)
+        with tempfile.TemporaryDirectory() as tmp:
+            opts = prepare(req, Path(tmp))
+            self.assertEqual(opts["video_mode"], "edit")
+            self.assertEqual([p.read_bytes() for p in opts["files"]], [b"motion",b"portrait",b"costume"])
+
+    def test_workflow_client(self):
+        face = Path(STATE.name)/"face.jpg"
+        face.write_bytes(b"test")
+        client = Muse2APIClient("http://127.0.0.1:1","test")
+        posted = []
+        def req(path, **kwargs):
+            if path == "/v1/models":
+                return app.models()
+            posted.append(kwargs["payload"])
+            return {"id": "flow01"}
+        client.request_json = req
+        client.poll_video_task = Mock(return_value={})
+        for model in [OMNI,MUSE]:
+            client.run_video_edit(video_path=None, face_path=face, prompt="@Image1", duration=5,
+                                  aspect_ratio="9:16",output_path=face,log_fn=lambda _:None,
+                                  video_model=model, video_resolution="360p", poll_interval=0)
+        self.assertEqual(posted[0]["model"],OMNI)
+        self.assertEqual(posted[0]["resolution"],"360p")
+        self.assertEqual(posted[1]["model"],MUSE)
+        self.assertNotIn("resolution",posted[1])
+        self.assertEqual(video_options({}, 10, "9:16")["video_model"], MUSE)
+
+    def test_no_cross_provider_recovery(self):
+        face = Path(STATE.name)/"face.jpg"
+        face.write_bytes(b"test")
+        eng = object.__new__(WorkflowEngine)
+        eng.make_muse_client = Mock()
+        eng.make_muse_client.return_value.run_video_edit.side_effect = RuntimeError("timeout")
+        eng.fetch_muse_media = Mock()
+        eng.load_muse_media_cache = Mock()
+        data = {"video_model":OMNI,"generation_mode":"similar_type"}
+        inputs = {"face":{"character_path":str(face)},"prompt":{"prompt":"测试"}}
+        with self.assertRaisesRegex(RuntimeError,"timeout"):
+            eng._exec_muse_generate("r", Path(STATE.name), "n", data, inputs)
+        eng.fetch_muse_media.assert_not_called()
+        eng.load_muse_media_cache.assert_not_called()
+
+    def test_batch_graph(self):
+        eng = object.__new__(GachaBatchEngine)
+        nodes, _ = eng._build_card_graph(mode="similar_type", character={"id":"c"},candidate_id="",
+                    douyin_url="", variant={"video_model":OMNI,"video_resolution":"360p"})
+        node = next(n for n in nodes if n["id"]=="n_muse")
+        self.assertEqual(node["data"]["video_model"],OMNI)
+        self.assertFalse(node["data"]["auto_cloud_recover"])
+
+    def test_browser_to_content(self):
+        from playwright.sync_api import sync_playwright
+        with tempfile.TemporaryDirectory() as root, sync_playwright() as pw:
+            tmp = Path(root)
+            video = tmp / "video.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=navy:s=360x640:d=3","-c:v","libx264",str(video)],check=True)
+            encoded = base64.b64encode(video.read_bytes()).decode()
+            browser = pw.chromium.launch(executable_path=app.CFG.chromium, headless=True)
+            page = browser.new_page()
+            project = page.url
+            html = """<form><textarea></textarea><button type=button>Omni Flash 1.2 3s 9:16 360p x1</button>
+            <button type=button onclick="const a=document.createElement('a');a.download='result.mp4';
+            const card=document.createElement('article');card.dataset.prompt='测试';
+            card.append(document.createElement('video'));
+            const bytes=Uint8Array.from(atob('"""+encoded+"""'),c=>c.charCodeAt(0));
+            a.href=window.URL.createObjectURL(new Blob([bytes],{type:'video/mp4'}));
+            card.append(a);document.body.append(card)">Generate</button></form>"""
+            page.on("pageerror", lambda e:print(str(e)[:180]))
+            page.route("**/*", lambda route:route.abort())
+            page.set_content(html)
+            service = app.FlowProvider(app.CFG, app.store)
+            service._page = lambda:page
+            service.project = project
+            service.automatic = True
+            service.enqueue = Mock()
+            req = app.VideoRequest(model=OMNI, prompt="测试", duration=3, resolution="360p")
+            created = service.submit(req)
+            command = service.enqueue.call_args.args[0]
+            original = page.wait_for_timeout
+            count = 0
+            def bounded(ms):
+                nonlocal count
+                count += 1
+                self.assertLess(count,10,(service.message, service._result_links(page, "测试"),page.locator("article").count()))
+                original(ms)
+            page.wait_for_timeout = bounded
+            service._run(*command[1:])
+            task = app.get_video(created["id"])
+            self.assertEqual(task["status"],"completed")
+            self.assertEqual(task["provider"],"flow")
+            self.assertEqual(Path(app.get_video_content(created["id"]).path).read_bytes(),video.read_bytes())
+            browser.close()
+
