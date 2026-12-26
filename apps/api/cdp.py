@@ -70,4 +70,11 @@ class CDP:
 
 
 def http_json(url: str, timeout: float = 5.0):
+    if "://127.0.0.1" in url or "://localhost" in url:
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            return session.get(url, timeout=timeout).json()
+        finally:
+            session.close()
     return requests.get(url, timeout=timeout).json()

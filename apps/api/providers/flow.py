@@ -431,6 +431,8 @@ class FlowProvider:
             return None
 
         for path in files:
+            before_assets = page.locator("button.asset-item").count()
+            used_popover = False
             for attempt in range(2):
                 cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping, headless=headless)
                 try:
@@ -445,6 +447,7 @@ class FlowProvider:
                         if trigger.count() > 0:
                             trigger.first.click()
                             page.wait_for_timeout(450)
+                            before_assets = page.locator("button.asset-item").count()
                         cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping, headless=headless)
                         direct = page.locator("input[type=file]")
                         if direct.count() == 1:
@@ -454,6 +457,8 @@ class FlowProvider:
                         target_btn = find_visible_upload()
                     if target_btn is None:
                         raise RuntimeError("未找到 Google Flow 上传媒体按钮，请确认项目编辑栏已打开")
+                    used_popover = True
+                    before_assets = page.locator("button.asset-item").count()
                     with page.expect_file_chooser(timeout=10000) as pick:
                         target_btn.click()
                     pick.value.set_files(str(path))
@@ -463,20 +468,59 @@ class FlowProvider:
                         continue
                     raise
 
-            # 上传后若弹出首次使用规则/协议弹窗，先处理弹窗，再等素材上传完成。
-            page.wait_for_timeout(600)
+            # 上传后若弹出首次使用规则/协议弹窗，先处理弹窗，再等新素材真正入库并出现在素材列表中。
+            page.wait_for_timeout(700)
             cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping, headless=headless)
             up_deadline = time.monotonic() + 35.0
+            want_is_video = path.suffix.lower() == ".mp4"
             while time.monotonic() < up_deadline:
                 if (cancelled and cancelled.is_set()) or (stopping and stopping.is_set()):
                     raise RuntimeError("已停止本地等待")
                 cls._wait_for_dialog_clear(page, report=report, cancelled=cancelled, stopping=stopping, headless=headless)
-                if page.get_by_role("button", name=uploading_re).locator("visible=true").count() == 0:
-                    break
+                still_uploading = page.get_by_role("button", name=uploading_re).locator("visible=true").count() > 0
+                if not still_uploading:
+                    if not used_popover:
+                        break
+                    assets = page.locator("button.asset-item:visible")
+                    acount = assets.count()
+                    if acount == 0:
+                        break
+                    first_txt = (assets.first.inner_text() or "").strip()
+                    type_ok = ("视频" in first_txt or "video" in first_txt.lower()) if want_is_video else ("图片" in first_txt or "image" in first_txt.lower())
+                    name_ok = (path.name in first_txt) or (path.stem in first_txt)
+                    if acount > before_assets and (name_ok or type_ok):
+                        break
+                    if before_assets == 0 and name_ok and type_ok:
+                        break
                 page.wait_for_timeout(400)
-            page.wait_for_timeout(400)
+            page.wait_for_timeout(350)
 
-        # 若浮层内有已启用的「添加到提示」按钮，自动点击将素材挂入提示框。
+            # 在浮层中确保选中本次上传的素材，再点击「添加到提示」挂入提示框。
+            if used_popover:
+                assets = page.locator("button.asset-item:visible")
+                if assets.count() > 0:
+                    active = page.locator("button.asset-item.asset-item-active:visible")
+                    active_txt = (active.first.inner_text() or "").strip() if active.count() > 0 else ""
+                    if path.stem not in active_txt:
+                        matched = assets.filter(has_text=path.stem)
+                        if matched.count() > 0:
+                            try:
+                                matched.first.click()
+                                page.wait_for_timeout(250)
+                            except Exception:
+                                pass
+                attach_btn = page.get_by_role("button", name=attach_re)
+                for idx in range(attach_btn.count()):
+                    cand = attach_btn.nth(idx)
+                    try:
+                        if cand.is_visible() and cand.is_enabled():
+                            cand.click()
+                            page.wait_for_timeout(400)
+                            break
+                    except Exception:
+                        continue
+
+        # 兼容非浮层模式下仍可见的「添加到提示」按钮
         attach_btn = page.get_by_role("button", name=attach_re)
         for idx in range(attach_btn.count()):
             cand = attach_btn.nth(idx)
@@ -510,12 +554,14 @@ class FlowProvider:
     @staticmethod
     def _video_tiles(page):
         # 读取新版 flow.google.com 媒体网格里的 <flow-video-tile> 列表。
+        # 剥离 =s512-rw / =s1600-rw 尺寸参数与查询串，避免虚拟滚动重绘时把旧视频误判为新成片。
         return page.evaluate("""() => Array.from(document.querySelectorAll('flow-video-tile')).map((tile, idx) => {
             const img = tile.querySelector('img');
             const vid = tile.querySelector('video');
             const dl = tile.querySelector('button.download-button, button[aria-label="下载"], button[aria-label="Download"]');
             const footer = tile.querySelector('button.footer-left');
-            const key = (img?.getAttribute('src') || vid?.getAttribute('src') || vid?.currentSrc || '').trim();
+            const rawKey = (img?.getAttribute('src') || vid?.getAttribute('src') || vid?.currentSrc || '').trim();
+            const key = rawKey.split('?')[0].replace(/=s\\d+[^/]*$/i, '');
             return {
                 idx,
                 key,
@@ -543,6 +589,151 @@ class FlowProvider:
                 page.wait_for_timeout(150)
             except Exception:
                 pass
+
+    @staticmethod
+    def _approve_credit_prompt(page, min_groups=0):
+        # 新版 flow.google.com 会在右侧对话面板弹出点数消耗确认单选组（批准 / 在项目中一律批准 / 拒绝）。
+        # 仅点击本次提交后新增且未选中的确认选项，优先选「在项目中一律批准」减少后续打断。
+        patterns = (
+            re.compile(r"(在项目中一律批准|Always approve)", re.I),
+            re.compile(r"^(?:check\s*)?(批准|Approve)$", re.I),
+        )
+        groups = page.locator('[role="radiogroup"].choice-container:visible, [role="radiogroup"]:visible')
+        gcount = groups.count()
+        if gcount > min_groups:
+            grp = groups.nth(gcount - 1)
+            if grp.locator('[role="radio"][aria-checked="true"]').count() > 0:
+                return False
+            radios = grp.locator('[role="radio"]:visible, .option-row:visible')
+            rcount = radios.count()
+            for pat in patterns:
+                for idx in range(rcount):
+                    cand = radios.nth(idx)
+                    try:
+                        if cand.get_attribute("aria-disabled") == "true":
+                            continue
+                        txt = re.sub(r"\s+", " ", cand.inner_text() or "").strip()
+                        if pat.search(txt):
+                            cand.click()
+                            page.wait_for_timeout(350)
+                            return True
+                    except Exception:
+                        continue
+        return False
+
+    @staticmethod
+    def _trigger_tile_download(page, tile_idx, resolution="720p"):
+        # 兼容宽屏直出下载按钮，以及 9:16 竖屏卡片收纳进「⋮ 更多选项 -> 下载 -> 720p 原始尺寸」二级菜单的场景。
+        tile_loc = page.locator("flow-video-tile").nth(tile_idx)
+        try:
+            tile_loc.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+        try:
+            tile_loc.hover(timeout=2000)
+            page.wait_for_timeout(300)
+        except Exception:
+            pass
+
+        dl_loc = tile_loc.locator(
+            'button.download-button, button[aria-label="下载"], button[aria-label="Download"]'
+        )
+        opened_from_more = False
+        if dl_loc.count() > 0:
+            try:
+                if dl_loc.first.is_visible():
+                    dl_loc.first.click(timeout=2500)
+                    page.wait_for_timeout(450)
+                else:
+                    opened_from_more = True
+            except Exception:
+                opened_from_more = True
+        else:
+            opened_from_more = True
+
+        if opened_from_more:
+            more_loc = tile_loc.locator(
+                'button[aria-label="更多选项"], button[aria-label="More options"], button.mat-mdc-menu-trigger'
+            )
+            if more_loc.count() == 0:
+                if dl_loc.count() > 0:
+                    dl_loc.first.click(force=True)
+                    page.wait_for_timeout(450)
+                else:
+                    return False
+            else:
+                more_loc.first.click(timeout=3000)
+                page.wait_for_timeout(450)
+                dl_menu = page.locator('[role="menuitem"]:visible').filter(
+                    has_text=re.compile(r"(下载|Download)", re.I)
+                )
+                if dl_menu.count() > 0:
+                    try:
+                        dl_menu.first.hover(timeout=2000)
+                        page.wait_for_timeout(450)
+                    except Exception:
+                        pass
+                    # 若悬停未展开子菜单，则点击一次触发展开或直接下载
+                    res_check = page.locator('[role="menuitem"]:visible').filter(
+                        has_text=re.compile(r"(720p|360p|1080p|原始|Original)", re.I)
+                    )
+                    if res_check.count() == 0:
+                        try:
+                            dl_menu.first.click(timeout=2500)
+                            page.wait_for_timeout(450)
+                        except Exception:
+                            pass
+
+        # 选择清晰度子菜单项（排除 GIF 动画，优先匹配目标分辨率或「原始尺寸」）
+        res_items = page.locator('[role="menuitem"]:visible').filter(
+            has_text=re.compile(r"(720p|360p|1080p|4K|原始|Original)", re.I)
+        )
+        rcount = res_items.count()
+        if rcount > 0:
+            want = (resolution or "720p").lower()
+            chosen = None
+            for mi in range(rcount):
+                txt = (res_items.nth(mi).inner_text() or "").lower()
+                if "gif" in txt:
+                    continue
+                if want in txt or "原始" in txt or "original" in txt:
+                    chosen = res_items.nth(mi)
+                    if want in txt and ("原始" in txt or "original" in txt):
+                        break
+            if chosen is None:
+                for mi in range(rcount):
+                    txt = (res_items.nth(mi).inner_text() or "").lower()
+                    if "gif" not in txt:
+                        chosen = res_items.nth(mi)
+                        break
+            (chosen or res_items.first).click(timeout=3000)
+            page.wait_for_timeout(400)
+        return True
+
+    @staticmethod
+    def _find_saved_mp4(dl_dir):
+        if not dl_dir or not dl_dir.is_dir():
+            return None
+        # 等待正在写入的 .crdownload 完成
+        if list(dl_dir.glob("*.crdownload")):
+            return None
+        mp4s = sorted(
+            (p for p in dl_dir.glob("*.mp4") if p.is_file() and p.stat().st_size > 1024),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        return mp4s[0] if mp4s else None
+
+    @staticmethod
+    def _policy_failure_count(page):
+        return page.evaluate("""() => {
+            const re = /(违反了我们的政策|violate our policies|could not be generated|生成失败)/i;
+            return Array.from(document.querySelectorAll('div, p, span')).filter(el => {
+                if (!(el.offsetWidth || el.offsetHeight)) return false;
+                const t = (el.innerText || '').trim();
+                return t.length > 0 && t.length < 180 && re.test(t);
+            }).length;
+        }""")
 
     @staticmethod
     def _is_auth_page(url):
@@ -667,12 +858,32 @@ class FlowProvider:
             if existing:
                 raise RuntimeError("输入框已有草稿，请先保存或清空草稿")
 
+        pre_upload_tiles = {t["key"] for t in self._video_tiles(page) if t.get("key")}
         if files:
             self._upload_files(page, files, report=report, cancelled=self.cancelled, stopping=self.stopping, headless=headless)
         self._wait_for_dialog_clear(page, report=report, cancelled=self.cancelled, stopping=self.stopping, headless=headless)
         editor.fill(prompt)
         desc = f"Omni Flash 1.2 · {opts['duration']}s · {opts['aspect_ratio']} · {opts['resolution']}"
         downloads = []
+        dl_dir = tmp / "downloads"
+        dl_dir.mkdir(exist_ok=True)
+        cdp_session = None
+        if headless or self.browser is not None:
+            try:
+                cdp_session = page.context.new_cdp_session(page)
+                cdp_session.send(
+                    "Browser.setDownloadBehavior",
+                    {"behavior": "allow", "downloadPath": str(dl_dir), "eventsEnabled": True},
+                )
+            except Exception:
+                try:
+                    if cdp_session is not None:
+                        cdp_session.send(
+                            "Page.setDownloadBehavior",
+                            {"behavior": "allow", "downloadPath": str(dl_dir)},
+                        )
+                except Exception:
+                    pass
 
         def downloaded(item):
             if item.suggested_filename.lower().endswith(".mp4"):
@@ -683,8 +894,11 @@ class FlowProvider:
             submitted = False
             submitted_modern = False
             old_links = set(self._result_links(page, prompt))
-            old_tiles = {t["key"] for t in self._video_tiles(page) if t.get("key")}
+            old_tiles = pre_upload_tiles | {t["key"] for t in self._video_tiles(page) if t.get("key")}
+            old_approval_groups = page.locator('[role="radiogroup"].choice-container:visible, [role="radiogroup"]:visible').count()
+            old_policy_fails = self._policy_failure_count(page)
             input_stems = {p.stem for p in files}
+            submit_ts = time.monotonic()
 
             if auto_submit:
                 # 优先适配新版 flow.google.com 提示框的生成按钮。
@@ -728,7 +942,9 @@ class FlowProvider:
             end = time.monotonic() + 600
             next_scan = 0
             clicked_tiles = set()
-            while not downloads:
+            approved_credits = False
+            saved_direct_mp4 = None
+            while not downloads and saved_direct_mp4 is None:
                 if page.is_closed():
                     if not headless:
                         self.project = ""
@@ -737,8 +953,17 @@ class FlowProvider:
                     raise RuntimeError("已停止本地等待，请在 Flow 查看已提交任务")
                 if time.monotonic() > end:
                     raise RuntimeError("等待本次项目下载超时，请在 Flow 查看结果，勿重复提交")
+                saved_direct_mp4 = self._find_saved_mp4(dl_dir)
+                if saved_direct_mp4 is not None:
+                    break
                 if submitted and time.monotonic() >= next_scan:
                     next_scan = time.monotonic() + 2
+                    if submitted_modern and self._policy_failure_count(page) > old_policy_fails:
+                        raise RuntimeError("Google Flow 拒绝生成：此生成内容可能违反平台安全政策，请调整服装/提示词或切换 Muse Video 2.0")
+                    if auto_submit and not approved_credits and self._approve_credit_prompt(page, min_groups=old_approval_groups):
+                        approved_credits = True
+                        report(55, ("已自动批准 Google Flow 点数确认，正在后台生成视频" if headless
+                                    else "已自动批准点数确认，等待成片自动下载") + " · " + desc)
                     new_links = set(self._result_links(page, prompt)) - old_links
                     if len(new_links) == 1:
                         href = new_links.pop()
@@ -751,6 +976,12 @@ class FlowProvider:
                             }""", href)
                     else:
                         tiles = self._video_tiles(page)
+                        # 真实线上 Flow 刚提交后的前 12 秒内虚拟滚动可能懒加载历史视频卡片，先并入基线避免误下旧片。
+                        if submitted_modern and project.startswith(("http://", "https://")) and (time.monotonic() - submit_ts) < 12.0:
+                            for tile in tiles:
+                                if tile.get("key"):
+                                    old_tiles.add(tile["key"])
+                            tiles = []
                         for tile in tiles:
                             key = tile.get("key") or ""
                             if not key or key in old_tiles or key in clicked_tiles:
@@ -761,25 +992,13 @@ class FlowProvider:
                             if tile.get("has_download") and tile.get("download_enabled"):
                                 clicked_tiles.add(key)
                                 report(80, "检测到新生成视频，正在后台自动下载")
-                                dl_loc = page.locator("flow-video-tile").nth(tile["idx"]).locator(
-                                    'button.download-button, button[aria-label="下载"], button[aria-label="Download"]'
-                                )
                                 try:
-                                    dl_loc.first.click(force=True)
+                                    ok_dl = self._trigger_tile_download(page, tile["idx"], opts["resolution"])
+                                    if not ok_dl:
+                                        clicked_tiles.discard(key)
                                 except Exception:
                                     clicked_tiles.discard(key)
                                     continue
-                                page.wait_for_timeout(400)
-                                if not downloads:
-                                    menu_items = page.locator('[role="menuitem"]:visible')
-                                    if menu_items.count() > 0:
-                                        chosen = None
-                                        for mi in range(menu_items.count()):
-                                            txt = (menu_items.nth(mi).inner_text() or "").lower()
-                                            if opts["resolution"].lower() in txt or "原始" in txt or "original" in txt:
-                                                chosen = menu_items.nth(mi)
-                                                break
-                                        (chosen or menu_items.first).click()
                                 break
                 page.wait_for_timeout(400)
 
@@ -787,7 +1006,24 @@ class FlowProvider:
                 raise RuntimeError("下载时项目已改变，拒绝接收")
             report(90, "校验本次下载")
             path = tmp / (tid + ".mp4")
-            downloads[0].save_as(str(path))
+            if saved_direct_mp4 is not None:
+                time.sleep(0.4)
+                shutil.copy2(saved_direct_mp4, path)
+            else:
+                try:
+                    downloads[0].save_as(str(path))
+                except Exception:
+                    # 兼容 headless CDP 下直接落盘到 downloadPath 时的读取回退
+                    dl_wait = time.monotonic() + 25.0
+                    found = None
+                    while time.monotonic() < dl_wait:
+                        found = self._find_saved_mp4(dl_dir)
+                        if found is not None:
+                            break
+                        page.wait_for_timeout(400)
+                    if found is None:
+                        raise
+                    shutil.copy2(found, path)
             duration = verify_mp4(path)
             if not submitted_modern and abs(duration - opts["duration"]) > 0.65:
                 raise RuntimeError("成片时长与任务不符，请核对下载内容")
@@ -801,6 +1037,11 @@ class FlowProvider:
                                    url=url, video={"url": url}, result={"filename": path.name, "bytes": size, "url": url, "kind": "video"})
         finally:
             page.remove_listener("download", downloaded)
+            if cdp_session is not None:
+                try:
+                    cdp_session.detach()
+                except Exception:
+                    pass
 
     def stop(self):
         self.stopping.set()

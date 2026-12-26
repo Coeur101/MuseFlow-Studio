@@ -466,28 +466,62 @@ class MuseEngine:
         self._ensure_local().current_context_id = val
 
     # ---------------- 浏览器生命周期 ----------------
+    def _current_cdp_port(self) -> int:
+        return int(getattr(self, "_cdp_port", 0) or self.cfg.cdp_port)
+
     def _debug_url(self):
-        return f"http://127.0.0.1:{self.cfg.cdp_port}/json/version"
+        return f"http://127.0.0.1:{self._current_cdp_port()}/json/version"
+
+    @staticmethod
+    def _is_port_free(port: int) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return True
+            except OSError:
+                return False
+
+    def _pick_cdp_port(self) -> int:
+        if self._is_port_free(self.cfg.cdp_port):
+            self._cdp_port = self.cfg.cdp_port
+            return self._cdp_port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        log.warning("默认 CDP 端口 %d 被占用，自动切换至可用端口 %d", self.cfg.cdp_port, port)
+        self._cdp_port = port
+        return port
+
+    def _kill_orphan_profile_chrome(self) -> None:
+        """清理上次异常退出遗留并占用同一 profile_dir 的孤儿 Chromium 进程。"""
+        if os.name != "nt":
+            return
+        prof = os.path.abspath(self.cfg.profile_dir).lower()
+        try:
+            ps_cmd = (
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                "Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($env:MUSE_PROF_MATCH) } | "
+                "Select-Object -ExpandProperty ProcessId"
+            )
+            env = dict(os.environ, MUSE_PROF_MATCH=prof)
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                env=env, text=True, stderr=subprocess.DEVNULL, timeout=8,
+            )
+            for line in out.splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    subprocess.run(
+                        ["taskkill", "/PID", line, "/T", "/F"],
+                        capture_output=True, timeout=5,
+                    )
+        except Exception:  # noqa: BLE001
+            pass
 
     def start(self):
         with self._start_lock:
             if self.proc and self.proc.poll() is None and self.browser:
                 return
-            env = dict(os.environ)
-            env.setdefault("HOME", self.cfg.home_dir)
-            env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
-            args = [
-                self.cfg.chromium,
-                "--headless=new", "--no-sandbox", "--disable-gpu",
-                "--disable-dev-shm-usage", "--disable-background-networking",
-                "--no-first-run", "--no-default-browser-check",
-                "--autoplay-policy=no-user-gesture-required",
-                "--window-size=1440,2400",
-                f"--remote-debugging-port={self.cfg.cdp_port}",
-                "--remote-allow-origins=*",
-                f"--user-data-dir={self.cfg.profile_dir}",
-                "about:blank",
-            ]
             # 尝试复用已有健康 CDP
             if not self.proc:
                 try:
@@ -498,6 +532,28 @@ class MuseEngine:
                 except Exception:
                     pass
 
+            if self.proc is not None or getattr(self, "_log", None) is not None:
+                self._reap_proc()
+            self._kill_orphan_profile_chrome()
+
+            port = self._pick_cdp_port()
+            env = dict(os.environ)
+            env.setdefault("HOME", self.cfg.home_dir)
+            env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
+            args = [
+                self.cfg.chromium,
+                "--headless=new", "--no-sandbox", "--disable-gpu",
+                "--disable-dev-shm-usage", "--disable-background-networking",
+                "--no-first-run", "--no-default-browser-check",
+                "--autoplay-policy=no-user-gesture-required",
+                "--window-size=1440,2400",
+                "--remote-debugging-address=127.0.0.1",
+                f"--remote-debugging-port={port}",
+                "--remote-allow-origins=*",
+                f"--user-data-dir={self.cfg.profile_dir}",
+                "about:blank",
+            ]
+
             # 清理残留锁
             for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
                 lp = os.path.join(self.cfg.profile_dir, lock_name)
@@ -507,23 +563,24 @@ class MuseEngine:
                     except Exception:
                         pass
 
-            if self.proc is not None or getattr(self, "_log", None) is not None:
-                self._reap_proc()
-
             os.makedirs(self.cfg.data_dir, exist_ok=True)
             self._log = open(os.path.join(self.cfg.data_dir, "chromium.log"), "ab", buffering=0)
             cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
             self.proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT,
                                          env=env, cwd=cwd_dir)
             last = None
-            for _ in range(90):
+            deadline = time.monotonic() + 45.0
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    last = RuntimeError(f"Chromium 启动后提前退出 (code={self.proc.returncode})")
+                    break
                 try:
-                    v = http_json(self._debug_url(), timeout=2)
+                    v = http_json(self._debug_url(), timeout=1.5)
                     self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
                     return
                 except Exception as exc:  # noqa: BLE001
                     last = exc
-                    time.sleep(1)
+                    time.sleep(0.5)
             self._reap_proc()
             raise MuseGenerationError(f"Chromium 启动失败: {last}")
 
@@ -531,18 +588,29 @@ class MuseEngine:
         proc = self.proc
         self.proc = None
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=terminate_timeout)
-            except Exception:  # noqa: BLE001
+            if os.name == "nt":
                 try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
+                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                   capture_output=True, timeout=5)
                     proc.wait(timeout=kill_timeout)
                 except Exception:  # noqa: BLE001
-                    pass
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=terminate_timeout)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        proc.wait(timeout=kill_timeout)
+                    except Exception:  # noqa: BLE001
+                        pass
         log_f = getattr(self, "_log", None)
         self._log = None
         if log_f is not None:
@@ -664,7 +732,7 @@ class MuseEngine:
             target_id = t_res.get("result", {}).get("targetId")
             if not target_id:
                 raise MuseGenerationError("Chromium 未返回独立页面 ID")
-            ws_url = f"ws://127.0.0.1:{self.cfg.cdp_port}/devtools/page/{target_id}"
+            ws_url = f"ws://127.0.0.1:{self._current_cdp_port()}/devtools/page/{target_id}"
             page = CDP(ws_url, timeout=180)
             page.send("Network.enable")
             page.send("Page.enable")
