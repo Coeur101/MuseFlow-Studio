@@ -382,13 +382,16 @@ class VideoTests(unittest.TestCase):
             c2 = [x["id"] for x in r2["recommended_costumes"]]
             p1 = [x["id"] for x in r1["recommended_poses"]]
             p2 = [x["id"] for x in r2["recommended_poses"]]
-            m1 = list(r1["plan"].get("motion_ids") or [])
-            m2 = list(r2["plan"].get("motion_ids") or [])
+            m1 = [x["id"] for x in (r1.get("recommended_motions") or [])]
+            m2 = [x["id"] for x in (r2.get("recommended_motions") or [])]
             self.assertEqual(len(c1), 6)
             self.assertEqual(len(c2), 6)
             self.assertNotEqual(set(c1), set(c2))
             self.assertNotEqual(set(p1), set(p2))
             self.assertNotEqual(m1, m2)
+            # 未手动点选时，绝不暗中将外部姿势库或表情胶囊强制写入工作流
+            self.assertEqual(r1["plan"]["motion_ids"], [])
+            self.assertEqual(r1["plan"]["pose_refs"], [])
 
     def test_director_chat_uses_local_cli_with_video_breakdown_to_pick_refs(self):
         from core import chat_director
@@ -498,7 +501,9 @@ class VideoTests(unittest.TestCase):
             self.assertIn("ref_sheet.jpg", captured["prompt_text"])
             self.assertEqual([x["id"] for x in res["recommended_costumes"][:3]], ["cos_9", "cos_7", "cos_5"])
             self.assertEqual([x["id"] for x in res["recommended_poses"][:3]], ["pose_10", "pose_8", "pose_6"])
-            self.assertEqual(res["plan"]["motion_ids"], picked_m)
+            self.assertEqual([x["id"] for x in res["recommended_motions"]], picked_m)
+            self.assertEqual(res["plan"]["motion_ids"], [])
+            self.assertEqual(res["plan"]["pose_refs"], [])
             self.assertIn("正面固定平视机位", res["assistant_message"]["video_breakdown_zh"])
 
     def test_flow_upload_via_two_step_popover_menu(self):

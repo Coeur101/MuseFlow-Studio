@@ -15,14 +15,24 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from .viral_analyzer import remix_brief
 from .douyin_parser import parse_and_download_douyin
+from .flow_safety import (
+    is_flow_policy_rejection,
+    is_risky_expression_tile_label,
+    sanitize_prompt_for_flow,
+)
 from .muse_client import OMNI, video_options
 from .gemini_cli import (
     compute_file_sha256,
+    design_frame0_prompt_with_gemini,
     review_video_with_gemini,
     write_muse_prompt_with_gemini,
 )
+from .viral_asset_extractor import extract_reference_frame
+from .video_similarity import check_similarity
 from .video_ops import (
+    load_asset_index,
     inject_iphone18pro_metadata,
     make_contact_sheet,
     register_asset,
@@ -62,6 +72,7 @@ class WorkflowEngine:
         load_muse_media_cache_fn: Callable[[], dict | None] | None = None,
         plugins=None,
         expression_motions=None,
+        prepare_remix_fn: Callable[[str], tuple[dict, dict]] | None = None,
     ) -> None:
         self.data_dir = data_dir
         self.inputs_dir = inputs_dir
@@ -73,6 +84,7 @@ class WorkflowEngine:
         self.pitfalls = pitfalls
         self.plugins = plugins
         self.expression_motions = expression_motions
+        self.prepare_remix = prepare_remix_fn
         self.load_settings = load_settings_fn
         self.load_state = load_state_fn
         self.save_state = save_state_fn
@@ -537,7 +549,7 @@ class WorkflowEngine:
         if node_type == "style_transform":
             return self._exec_style_transform(data)
         if node_type == "cli_prompt":
-            return self._exec_cli_prompt(run_id, node_id, data, inputs)
+            return self._exec_cli_prompt(run_id, node_id, data, inputs, run_dir=run_dir)
         if node_type == "muse_generate":
             return self._exec_muse_generate(run_id, run_dir, node_id, data, inputs)
         if node_type == "local_model_qa":
@@ -557,6 +569,11 @@ class WorkflowEngine:
         cand = None
         if cand_id:
             cand = next((c for c in st.get("candidates", []) if c.get("id") == cand_id), None)
+            if not cand:
+                raise RuntimeError("指定参考视频已失效，请重新选择")
+        elif douyin_url:
+            cand = next((c for c in st.get("candidates", []) if c.get("url") == douyin_url
+                         and c.get("status") == "ready" and Path(c.get("local_video") or "").is_file()), None)
         if not cand and douyin_url:
             self._append_log(run_id, node_id, f"正在调用视频插件解析并下载抖音无水印视频: {douyin_url}")
             if self.plugins:
@@ -580,23 +597,21 @@ class WorkflowEngine:
                 source_ref=res["canonical_url"],
                 notes=f"工作流解析 | 作者:{res['author']} | {res['desc'][:60]}",
             )
-            return {
-                "candidate_id": "",
-                "title": res["desc"] or res["canonical_url"],
-                "author": res["author"],
-                "video_path": str(vid_path),
-                "video_url": self.path_to_web_url(str(vid_path)),
-                "sheet_path": str(sheet_path),
-                "sheet_url": self.path_to_web_url(str(sheet_path)),
-                "duration": summary["duration"] or res["duration"],
-                "aspect_ratio": summary["aspect_ratio"],
-                "resolution": summary["resolution"],
-            }
+            with self.state_lock:
+                state = self.load_state()
+                cand = next((c for c in state["candidates"] if c.get("aweme_id") == res["aweme_id"]
+                             and c.get("status") == "ready"), None)
+                if not cand:
+                    cand = {**res, "id": f"cand_{uuid.uuid4().hex[:10]}", "source": "workflow",
+                            "url": douyin_url, "title": res["desc"] or res["canonical_url"],
+                            "local_video": str(vid_path), "sheet_path": str(sheet_path),
+                            "duration": summary["duration"] or res["duration"],
+                            "resolution": summary["resolution"], "aspect_ratio": summary["aspect_ratio"],
+                            "created_at": _now_iso(), "status": "ready", "selection": "pending", "error": ""}
+                    state["candidates"].insert(0, cand)
+                    self.save_state(state)
 
-        if not cand:
-            # 兜底选取资料库中第一条已就绪爆款
-            cand = next((c for c in st.get("candidates", []) if c.get("status") == "ready" and c.get("local_video")), None)
-        if not cand or not cand.get("local_video") or not Path(cand["local_video"]).exists():
+        if not cand or cand.get("status") != "ready" or not Path(cand.get("local_video") or "").is_file():
             raise RuntimeError("请先在『爆款视频源』节点选择一条已下载的爆款视频，或粘贴抖音链接。")
 
         vid_path = Path(cand["local_video"])
@@ -615,7 +630,7 @@ class WorkflowEngine:
             "sheet_path": str(sheet_path),
             "sheet_url": self.path_to_web_url(str(sheet_path)),
             "duration": float(cand.get("duration") or 10),
-            "aspect_ratio": "9:16",
+            "aspect_ratio": cand.get("aspect_ratio") or "9:16",
             "resolution": cand.get("resolution") or "1080x1920",
         }
 
@@ -725,10 +740,12 @@ class WorkflowEngine:
         return [item[2] for item in scored[:max_n]]
 
     def _exec_character_model(self, node_id: str, data: dict) -> dict:
-        chars = {c["id"]: c for c in self.list_characters()}
-        cid = str(data.get("character_id") or "default_base_face").strip()
-        char = chars.get(cid) or next(iter(chars.values()), None)
-        if not char or not Path(char["path"]).exists():
+        char_list = self.list_characters()
+        chars = {c["id"]: c for c in char_list}
+        default_cid = char_list[0]["id"] if char_list else "default_base_face"
+        cid = str(data.get("character_id") or default_cid).strip()
+        char = chars.get(cid)
+        if not char or not Path(char["path"]).is_file():
             raise RuntimeError(f"节点 {node_id} 找不到有效基础人模（{cid}）")
         identity_desc = str(data.get("identity_desc_override") or "").strip() or char.get("identity_desc", "")
         layout_type = str(data.get("layout_type") or char.get("layout_type") or "four_panel")
@@ -754,6 +771,8 @@ class WorkflowEngine:
         )
         expr_sheet = char.get("expression_sheet") or {}
         expr_sheet_path = str(expr_sheet.get("path") or "") if expr_sheet.get("path") and Path(expr_sheet["path"]).exists() else ""
+        raw_body = char.get("body_ref_paths") if isinstance(char.get("body_ref_paths"), dict) else {}
+        body_ref_paths = {str(k): str(v) for k, v in raw_body.items() if v and Path(str(v)).exists()}
         return {
             "character_id": char["id"],
             "character_name": char["name"],
@@ -761,6 +780,7 @@ class WorkflowEngine:
             "preview_url": char.get("preview_url") or self.path_to_web_url(char["path"]),
             "layout_type": layout_type,
             "identity_desc": identity_desc,
+            "body_ref_paths": body_ref_paths,
             "expression_tiles": all_tiles,
             "expression_sheet_path": expr_sheet_path,
             "use_expression_pack": use_expr_pack,
@@ -791,17 +811,25 @@ class WorkflowEngine:
             "expression_label": "" if gen_mode != "similar_type" else str(data.get("expression_label") or "").strip(),
             "action": "" if gen_mode != "similar_type" else str(data.get("action") or "").strip(),
             "action_label": "" if gen_mode != "similar_type" else str(data.get("action_label") or "").strip(),
+            "variant_index": int(data.get("variant_index") or 0),
             "choreography_note": str(data.get("choreography_note") or "").strip(),
             "costume_ref_path": "" if face_only else str(data.get("costume_ref_path") or "").strip(),
             "costume_ref_label": "" if face_only else str(data.get("costume_ref_label") or "").strip(),
             "pose_ref_path": "" if gen_mode != "similar_type" else str(data.get("pose_ref_path") or "").strip(),
             "pose_ref_label": "" if gen_mode != "similar_type" else str(data.get("pose_ref_label") or "").strip(),
             "motion_ids": [str(x).strip() for x in (data.get("motion_ids") or []) if str(x).strip()],
-            "duration": max(4, min(30, int(data.get("duration") or 10))),
+            "duration": max(3, min(30, int(data.get("duration") or 10))),
             "aspect_ratio": str(data.get("aspect_ratio") or "9:16"),
         }
 
-    def _exec_cli_prompt(self, run_id: str, node_id: str, data: dict, inputs: dict[str, dict]) -> dict:
+    def _exec_cli_prompt(
+        self,
+        run_id: str,
+        node_id: str,
+        data: dict,
+        inputs: dict[str, dict],
+        run_dir: Path | None = None,
+    ) -> dict:
         settings = self.load_settings()
         video_in = inputs.get("video") or {}
         face_in = inputs.get("face") or {}
@@ -816,7 +844,7 @@ class WorkflowEngine:
 
         gen_mode = str(style_in.get("generation_mode") or data.get("generation_mode") or "exact_replica")
         face_only = bool(style_in.get("face_only", True)) if gen_mode != "similar_type" else False
-        duration = max(4, min(30, int(style_in.get("duration") or round(video_in.get("duration") or 10))))
+        duration = max(3, min(30, int(style_in.get("duration") or round(video_in.get("duration") or 10))))
         aspect_ratio = str(style_in.get("aspect_ratio") or video_in.get("aspect_ratio") or "9:16")
         outfit = str(style_in.get("outfit") or "").strip()
         bg = str(style_in.get("background") or "").strip()
@@ -903,6 +931,24 @@ class WorkflowEngine:
         engine = str(data.get("engine") or "cli").strip().lower()
         manual_prompt = str(data.get("manual_prompt") or "").strip()
 
+        if gen_mode == "similar_type" and video_in.get("candidate_id") and engine not in ("manual", "rule_fallback"):
+            if not self.prepare_remix:
+                raise RuntimeError("未配置二创拆解服务")
+            self._append_log(run_id, node_id, "正在核对分镜、运镜与造型参考")
+            analysis, assets = self.prepare_remix(video_in["candidate_id"])
+            self._check_cancelled(run_id)
+            choreo_note += "\n" + remix_brief(analysis, assets, style_in.get("variant_index", 0))
+        elif gen_mode == "similar_type" and video_in.get("candidate_id") and engine == "rule_fallback":
+            cand = next((c for c in self.load_state()["candidates"] if c["id"] == video_in["candidate_id"]), {})
+            if cand.get("breakdown"):
+                choreo_note += "\n" + remix_brief(cand["breakdown"]["analysis"],
+                    (cand.get("extracted_assets") or {}).get("items") or {}, style_in.get("variant_index", 0))
+
+        frame0_image_path: Path | None = None
+        frame0_prompt = ""
+        frame0_framing_zh = ""
+        frame0_anchors_zh = ""
+
         if engine == "manual" and manual_prompt:
             prompt_text = manual_prompt
             type_breakdown_zh = "使用手动编写的提示词"
@@ -919,10 +965,10 @@ class WorkflowEngine:
                 outfit_text=(
                     f"Use {costume_img_tag} ({costume_ref_label or outfit}) as a soft wardrobe aesthetic and styling reference (natural color harmony, wearable silhouette, organic fabric drape—NOT rigid 1:1 cloning); adapt naturally to @Image1's real human body and NEVER copy any mannequin, face, or backdrop."
                     if costume_img_tag
-                    else (outfit or "Change her outfit completely to a sweet-chic K-pop dance look.")
+                    else (outfit or "Match a realistic everyday wearable outfit harmonious with the reference video.")
                 ),
-                background_text=bg or "Replace the original background completely with a bright minimalist Korean bedroom.",
-                makeup_text=makeup or "Keep her exact facial bone structure unchanged with fresh sheer peach-pink blush.",
+                background_text=bg or "Real-world everyday indoor/outdoor setting with natural window daylight and static lived-in background.",
+                makeup_text=makeup or "Keep her exact facial bone structure and native hairstyle/bangs unchanged with clean daily makeup.",
                 choreography_text="\n".join(
                     x
                     for x in (
@@ -942,8 +988,8 @@ class WorkflowEngine:
                 natural_vivacity=natural_vivacity,
                 vivacity_level=vivacity_level,
             )
-            type_breakdown_zh = "离线七段式规则组装"
-            choreography_zh = choreo_note or "逐拍复刻原片编舞"
+            type_breakdown_zh = "离线精简规则组装"
+            choreography_zh = choreo_note or "稀疏自然节奏编排"
             captions_detected = ""
             cli_meta = {"cli_kind": "rule_fallback"}
         else:
@@ -956,11 +1002,91 @@ class WorkflowEngine:
             sys_prompt_tpl = str(data.get("system_prompt_template") or "").strip()
             ref_sheet = Path(video_in["sheet_path"]) if video_in.get("sheet_path") and Path(video_in["sheet_path"]).exists() else None
 
-            mode_zh = "同类爆款二创（原创防相似）" if gen_mode == "similar_type" else "完整动作复刻"
+            # 全自动两段式第 0 帧实景定妆锚点：仅在 similar_type 且网关配置可用、非演练模式且未禁用 auto_frame0 时自动执行
+            auto_frame0 = bool(data.get("auto_frame0", True))
+            can_gen_frame0 = bool(
+                gen_mode == "similar_type"
+                and auto_frame0
+                and not bool(data.get("dry_run"))
+                and (bool(settings.get("muse2api_base_url")) or bool(data.get("force_frame0")))
+            )
+            if can_gen_frame0:
+                work_f0_dir = run_dir if run_dir is not None else (self.runs_dir / run_id)
+                work_f0_dir.mkdir(parents=True, exist_ok=True)
+                body_refs = face_in.get("body_ref_paths") if isinstance(face_in.get("body_ref_paths"), dict) else {}
+                body_ref_str = str(body_refs.get("full_body") or body_refs.get("half_body") or "").strip()
+                body_ref_p = Path(body_ref_str) if body_ref_str and Path(body_ref_str).exists() else None
+                scene_ref_p: Path | None = costume_ref_path
+                if scene_ref_p is None and video_in.get("video_path") and Path(video_in["video_path"]).exists():
+                    try:
+                        cand_ref = work_f0_dir / f"{node_id}_scene_ref.jpg"
+                        ref_dur = float(video_in.get("duration") or 5.0)
+                        extract_reference_frame(Path(video_in["video_path"]), min(1.5, ref_dur * 0.25), cand_ref, duration=ref_dur)
+                        if cand_ref.exists() and cand_ref.stat().st_size > 1000:
+                            scene_ref_p = cand_ref
+                    except Exception:  # noqa: BLE001
+                        scene_ref_p = None
+                try:
+                    self._append_log(run_id, node_id, "[全自动第 0 帧] 正在基于人物画像与参考视频设计实景定妆照提示词...")
+                    f0_design = design_frame0_prompt_with_gemini(
+                        cli_bin=cli_bin,
+                        model=model,
+                        face_model_path=Path(face_in["character_path"]),
+                        character_desc=face_in.get("identity_desc", ""),
+                        ref_sheet_path=ref_sheet,
+                        body_ref_path=body_ref_p,
+                        scene_ref_path=scene_ref_p,
+                        outfit_text=outfit,
+                        background_text=bg,
+                        makeup_text=makeup,
+                        aspect_ratio=aspect_ratio,
+                        extra_user_note=choreo_note,
+                        cli_provider=cli_provider,
+                        custom_args_template=custom_tpl,
+                    )
+                    frame0_prompt = f0_design["frame0_prompt_en"]
+                    frame0_framing_zh = f0_design.get("framing_plan_zh") or ""
+                    frame0_anchors_zh = f0_design.get("five_anchors_zh") or ""
+                    self._append_log(
+                        run_id,
+                        node_id,
+                        f"[全自动第 0 帧] 五锚点规划：{frame0_anchors_zh[:120] or '已对齐人模与原片'}，开始调用生图...",
+                    )
+                    f0_out = work_f0_dir / f"{node_id}_frame0.jpg"
+                    client = self.make_muse_client()
+                    client.generate_frame0_image(
+                        face_path=Path(face_in["character_path"]),
+                        body_ref_path=body_ref_p,
+                        scene_ref_path=scene_ref_p,
+                        prompt=frame0_prompt,
+                        aspect_ratio=aspect_ratio,
+                        output_path=f0_out,
+                        log_fn=lambda msg: self._append_log(run_id, node_id, msg),
+                    )
+                    if f0_out.exists() and f0_out.stat().st_size > 1000:
+                        frame0_image_path = f0_out
+                        self._append_log(
+                            run_id,
+                            node_id,
+                            f"[全自动第 0 帧就绪] 已生成实景定妆锚点图 -> {f0_out.name}，后续视频提示词与生成将严格以该图为第 0 帧。",
+                        )
+                except Exception as f0_exc:  # noqa: BLE001
+                    self._append_log(
+                        run_id,
+                        node_id,
+                        f"[第 0 帧定妆回退] 自动生图未完成（{str(f0_exc)[:140]}），已平滑回退至精简直出写词流程。",
+                        level="warn",
+                    )
+
+            mode_zh = (
+                "两段式第 0 帧锚点原创"
+                if frame0_image_path
+                else ("同类爆款二创（精简稀疏版）" if gen_mode == "similar_type" else "完整动作复刻")
+            )
             self._append_log(
                 run_id,
                 node_id,
-                f"调用本地 CLI ({cli_bin} / model={model or '默认'} / 模式={mode_zh} / {'使用画布自定义母版' if sys_prompt_tpl else '使用默认母版'}) 分析 2fps 拼图并生成提示词...",
+                f"调用本地 CLI ({cli_bin} / model={model or '默认'} / 模式={mode_zh} / {'使用画布自定义母版' if sys_prompt_tpl else '使用默认母版'}) 分析素材并生成精简提示词...",
             )
             stream_buf: list[str] = []
 
@@ -993,24 +1119,25 @@ class WorkflowEngine:
                 model=model,
                 ref_sheet_path=ref_sheet,
                 face_model_path=Path(face_in["character_path"]),
-                character_layout=face_in.get("layout_type", "four_panel"),
+                character_layout="single_portrait" if frame0_image_path else face_in.get("layout_type", "four_panel"),
                 character_desc=face_in.get("identity_desc", ""),
-                outfit_text=outfit or "Change her outfit completely to a sweet-chic K-pop dance look.",
-                background_text=bg or "Replace the original background completely with a bright minimalist Korean bedroom.",
-                makeup_text=makeup or "Keep her exact facial bone structure unchanged with fresh sheer peach-pink blush.",
+                outfit_text=outfit or "Match a realistic everyday wearable outfit harmonious with the reference video.",
+                background_text=bg or "Real-world everyday environment with natural lighting matching the reference video.",
+                makeup_text=makeup or "Keep her exact facial bone structure and native hairstyle/bangs unchanged with clean daily makeup.",
                 duration=duration,
                 aspect_ratio=aspect_ratio,
                 active_pitfalls=self.pitfalls.load().get("entries", []),
                 extra_user_note=choreo_note,
                 expression_text=expression,
                 action_text=action,
-                expression_ref_paths=expr_ref_paths,
-                expression_ref_labels=expr_ref_labels,
+                expression_ref_paths=expr_ref_paths[:1] if frame0_image_path else expr_ref_paths,
+                expression_ref_labels=expr_ref_labels[:1] if frame0_image_path else expr_ref_labels,
                 expression_sheet_path=expr_sheet_path,
-                costume_ref_path=costume_ref_path,
-                costume_ref_label=costume_ref_label,
+                costume_ref_path=None if frame0_image_path else costume_ref_path,
+                costume_ref_label="" if frame0_image_path else costume_ref_label,
                 pose_ref_path=pose_ref_path,
                 pose_ref_label=pose_ref_label,
+                frame0_image_path=frame0_image_path,
                 expression_motion_timeline=motion_prompt_en,
                 motion_driver_sheet_path=motion_driver_sheet_path,
                 motion_driver_label=motion_driver_label,
@@ -1029,6 +1156,12 @@ class WorkflowEngine:
             captions_detected = gem.get("captions_detected") or ""
             cli_meta = gem.get("cli_meta") or {}
 
+        if gen_mode == "similar_type" and engine != "manual":
+            prompt_text += (
+                "\n@Image1 is the sole identity and framing reference. Keep one person, stable facial geometry, "
+                "native hairstyle/bangs, body proportions, limb lengths, hands and joint anatomy throughout. Preserve the "
+                "exact visible wardrobe, lighting and static background with zero hallucinated items. Never end with a stiff goodbye wave."
+            )
         enforce_preflight = bool(data.get("enforce_preflight", True))
         ok, preflight_log, violations = self.pitfalls.preflight(prompt_text, generation_mode=gen_mode)
         self._append_log(run_id, node_id, f"避坑预检结果: {'通过' if ok else '拦截 (' + str(len(violations)) + ' 项)'}")
@@ -1037,6 +1170,8 @@ class WorkflowEngine:
 
         return {
             "prompt": prompt_text,
+            "style_targets": {k: style_in[k] for k in ("outfit", "makeup", "expression", "action") if style_in.get(k)},
+            "source_path": video_in.get("video_path") or "",
             "type_breakdown_zh": type_breakdown_zh,
             "choreography_zh": choreography_zh,
             "captions_detected": captions_detected,
@@ -1060,6 +1195,11 @@ class WorkflowEngine:
             "motion_driver_label": motion_driver_label,
             "natural_vivacity": natural_vivacity,
             "vivacity_level": vivacity_level,
+            "frame0_image": str(frame0_image_path) if frame0_image_path else "",
+            "frame0_image_url": self.path_to_web_url(str(frame0_image_path)) if frame0_image_path else "",
+            "frame0_prompt": frame0_prompt,
+            "frame0_framing_zh": frame0_framing_zh,
+            "frame0_anchors_zh": frame0_anchors_zh,
         }
 
     def _exec_muse_generate(self, run_id: str, run_dir: Path, node_id: str, data: dict, inputs: dict[str, dict]) -> dict:
@@ -1158,14 +1298,21 @@ class WorkflowEngine:
             self._check_cancelled(run_id)
             self._append_log(run_id, node_id, msg)
 
+        f0_str = str(prompt_in.get("frame0_image") or "").strip()
+        f0_path = Path(f0_str) if f0_str and Path(f0_str).exists() and gen_mode == "similar_type" else None
+        primary_image_path = f0_path or Path(face_in["character_path"])
+        if f0_path:
+            _log(f"[两段式第 0 帧锚点] 已将实景定妆照 {f0_path.name} 作为 @Image1 第 0 帧送入视频生成")
+
         picked_tiles = (
             prompt_in.get("picked_expression_tiles")
             or face_in.get("picked_expression_tiles")
             or []
         )
-        extra_face_paths = [Path(t["path"]) for t in picked_tiles if t.get("path") and Path(t["path"]).exists()][:2]
+        max_extra = 1 if f0_path else 2
+        extra_face_paths = [Path(t["path"]) for t in picked_tiles if t.get("path") and Path(t["path"]).exists()][:max_extra]
         cos_str = str(prompt_in.get("costume_ref_path") or "").strip()
-        costume_ref_path = Path(cos_str) if cos_str and Path(cos_str).exists() else None
+        costume_ref_path = None if f0_path else (Path(cos_str) if cos_str and Path(cos_str).exists() else None)
 
         plugins = getattr(self, "plugins", None)
 
@@ -1184,14 +1331,15 @@ class WorkflowEngine:
             task_id_holder["id"] = tid
             self._set_node_state(run_id, node_id, status="running", output={**options, "task_id": tid})
 
+        effective_prompt = prompt_text
         try:
             res = client.run_video_edit(
                 **options,
                 video_path=vid_arg,
-                face_path=Path(face_in["character_path"]),
+                face_path=primary_image_path,
                 extra_face_paths=extra_face_paths,
                 costume_ref_path=costume_ref_path,
-                prompt=prompt_text,
+                prompt=effective_prompt,
                 duration=duration,
                 aspect_ratio=aspect_ratio,
                 output_path=raw_out,
@@ -1205,7 +1353,53 @@ class WorkflowEngine:
             task_id = res.get("task_id") or task_id_holder["id"]
         except Exception as exc:  # noqa: BLE001
             err_msg = str(exc)
-            if not is_flow and bool(data.get("auto_cloud_recover", True)) and any(
+            if is_flow and is_flow_policy_rejection(err_msg):
+                _log(
+                    "[Google Flow 安全自愈] 首次生成触发平台安全政策拦截，"
+                    "正在自动执行强降敏提示词改写并在 Google Flow 重试 1 次..."
+                )
+                retry_prompt, retry_notes = sanitize_prompt_for_flow(prompt_text, strict=True)
+                safe_tiles = [
+                    t for t in picked_tiles
+                    if not is_risky_expression_tile_label(str(t.get("label") or ""))
+                ]
+                retry_extras = [
+                    Path(t["path"]) for t in safe_tiles
+                    if t.get("path") and Path(t["path"]).exists()
+                ][:2]
+                if len(retry_extras) < len(extra_face_paths):
+                    _log(
+                        f"[Google Flow 安全自愈] 已跳过 {len(extra_face_paths) - len(retry_extras)} 张易触发误报的表情参考图"
+                    )
+                if retry_notes:
+                    _log(f"[Google Flow 安全自愈] 强降敏调整项：{'、'.join(retry_notes)}")
+                effective_prompt = retry_prompt
+                try:
+                    res = client.run_video_edit(
+                        **options,
+                        video_path=vid_arg,
+                        face_path=primary_image_path,
+                        extra_face_paths=retry_extras,
+                        costume_ref_path=costume_ref_path,
+                        prompt=effective_prompt,
+                        duration=duration,
+                        aspect_ratio=aspect_ratio,
+                        output_path=raw_out,
+                        log_fn=_log,
+                        generation_mode=gen_mode,
+                        video_optimizer_fn=_video_opt if plugins else None,
+                        on_task_created=remember_task,
+                        poll_interval=poll_interval,
+                        max_wait=max_wait,
+                        flow_strict_safety=True,
+                    )
+                    task_id = res.get("task_id") or task_id_holder["id"]
+                    _log(f"[Google Flow 安全自愈成功] 强降敏重试已生成成片 -> {raw_out.name}")
+                except Exception as retry_exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"Google Flow 强降敏自动重试仍被安全政策拒绝：{retry_exc}（建议更换为更日常的服装/参考图后重试）"
+                    ) from retry_exc
+            elif not is_flow and bool(data.get("auto_cloud_recover", True)) and any(
                 tok in err_msg.lower() for tok in ("超时", "timeout", "progress=40", "progress=25")
             ):
                 _log("[L-002 自动自愈] 检测到轮询超时，正在核查 Muse 云端最新出片...")
@@ -1234,8 +1428,10 @@ class WorkflowEngine:
             "duration": duration,
             "aspect_ratio": aspect_ratio,
             "generation_mode": gen_mode,
-            "prompt": prompt_text,
+            "prompt": effective_prompt,
             "ref_sheet": video_in.get("sheet_path") or "",
+            "frame0_image": str(f0_path) if f0_path else "",
+            "frame0_image_url": self.path_to_web_url(str(f0_path)) if f0_path else "",
             "title": video_in.get("title") or raw_out.name,
             "outfit_label": prompt_in.get("outfit_label") or "Muse 成片",
         }
@@ -1271,8 +1467,11 @@ class WorkflowEngine:
 
         ref_sheet_str = str(video_in.get("sheet_path") or raw_in.get("ref_sheet") or "").strip()
         ref_sheet = Path(ref_sheet_str) if ref_sheet_str and Path(ref_sheet_str).exists() else None
-        prompt_used = str(prompt_in.get("prompt") or raw_in.get("prompt") or "")
+        prompt_used = str(raw_in.get("prompt") or prompt_in.get("prompt") or "")
         gen_mode = str(raw_in.get("generation_mode") or prompt_in.get("generation_mode") or "exact_replica")
+        if gen_mode == "similar_type" and prompt_in.get("style_targets"):
+            prompt_used += "\n核验以下造型及表演要求，参考项只核对风格与节奏：" + json.dumps(
+                prompt_in["style_targets"], ensure_ascii=False)
 
         cli_provider = str(data.get("cli_provider") or "").strip()
         cli_bin = str(data.get("cli_bin") or "").strip() or (
@@ -1363,6 +1562,23 @@ class WorkflowEngine:
                 custom_args_template=custom_tpl,
                 on_event=_on_qa_evt,
             )
+
+        if gen_mode == "similar_type" and qa_res.get("passed"):
+            history = [r["qa_report"].get("raw_video") for r in self.list_runs()
+                       if r.get("id") != run_id and (r.get("qa_report") or {}).get("passed")]
+            history.extend(a.get("path") for a in load_asset_index(self.outputs_dir)["assets"]
+                           if a.get("role") == "output")
+            comparison = check_similarity(raw_path, video_in.get("video_path") or prompt_in.get("source_path") or "", history)
+            qa_res["similarity"] = comparison
+            self._append_log(run_id, node_id, f"查重对比 {comparison['checked']} 条，跳过 {comparison['skipped']} 条，最多相近 {comparison['matched']} 帧")
+            if comparison["duplicate"]:
+                reason = f"与{comparison['source']} {comparison['filename']} 高度相似（{comparison['matched']} 帧）"
+                qa_res.update(passed=False, all_gates_passed=False, failed_gates=["QA-4"],
+                              summary_zh=reason, symptom=reason, revised_prompt="",
+                              fix="重新设计开头、场景与动作节奏")
+                qa_res.setdefault("scores", {})["QA-4"] = "FAIL - " + reason
+                qa_res.setdefault("gate_details", {})["QA-4"] = {"passed": False, "raw": "FAIL - " + reason}
+                qa_res.setdefault("verification", {})["verified_by_local_model"] = False
 
         out = {
             "passed": bool(qa_res.get("passed")),

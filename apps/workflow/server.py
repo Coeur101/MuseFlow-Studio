@@ -62,12 +62,19 @@ from core.video_ops import (
 from core.chat_director import WorkflowChatDirector
 from core.expression_motion_store import ExpressionMotionStore
 from core.gacha_engine import GachaBatchEngine
+from core.daily_batch import DailyBatch
+from core.persona_pack import import_persona_pack_zip
 from core.plugin_manager import PluginDisabledError, PluginManager
 from core.pose_gallery import PoseGalleryStore
-from core.viral_analyzer import analyze_viral_video_with_skill
+from core.viral_analyzer import valid_analysis
+from core.viral_asset_extractor import (
+    PresetVerificationManager,
+    extract_viral_assets_from_candidate,
+)
 from core.workflow_engine import WorkflowEngine
 
 BASE_DIR = Path(__file__).resolve().parent
+DAILY: DailyBatch | None = None
 WEB_DIR = BASE_DIR / "web"
 WEB_DIST_DIR = WEB_DIR / "dist"
 RESOURCES_DIR = BASE_DIR / "resources"
@@ -77,6 +84,8 @@ JOBS_DIR = DATA_DIR / "jobs"
 WORKFLOW_RUNS_DIR = DATA_DIR / "workflow_runs"
 ANALYSES_DIR = DATA_DIR / "analyses"
 EXPRESSION_MOTIONS_DIR = DATA_DIR / "expression_motion_clips"
+PRESET_REFS_DIR = DATA_DIR / "preset_refs"
+PRESET_VERIFICATIONS_DIR = DATA_DIR / "preset_verifications"
 INPUTS_DIR = BASE_DIR / "inputs"
 OUTPUTS_DIR = BASE_DIR / "outputs"
 
@@ -98,6 +107,7 @@ EXPRESSION_MOTIONS: ExpressionMotionStore | None = None
 WORKFLOW_ENGINE: WorkflowEngine | None = None
 GACHA_ENGINE: GachaBatchEngine | None = None
 CHAT_DIRECTOR: WorkflowChatDirector | None = None
+PRESET_VERIFIER: PresetVerificationManager | None = None
 
 
 def get_expression_motions() -> ExpressionMotionStore:
@@ -108,12 +118,43 @@ def get_expression_motions() -> ExpressionMotionStore:
     return EXPRESSION_MOTIONS
 
 
+def get_preset_verifier() -> PresetVerificationManager:
+    global PRESET_VERIFIER
+    if PRESET_VERIFIER is None:
+        ensure_dirs()
+        PRESET_VERIFIER = PresetVerificationManager(
+            data_dir=DATA_DIR,
+            presets=PRESETS,
+            expression_motions=get_expression_motions(),
+            list_characters_fn=list_all_characters,
+            load_settings_fn=load_settings,
+            load_state_fn=load_state,
+            save_state_fn=save_state,
+            state_lock=STATE_LOCK,
+            make_muse_client_fn=make_muse_client,
+            build_rule_prompt_fn=build_rule_prompt,
+            path_to_web_url_fn=path_to_web_url,
+        )
+    return PRESET_VERIFIER
+
+
 def now_iso() -> str:
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def ensure_dirs() -> None:
-    for d in (DATA_DIR, CHARACTERS_DIR, JOBS_DIR, WORKFLOW_RUNS_DIR, ANALYSES_DIR, EXPRESSION_MOTIONS_DIR, INPUTS_DIR, OUTPUTS_DIR):
+    for d in (
+        DATA_DIR,
+        CHARACTERS_DIR,
+        JOBS_DIR,
+        WORKFLOW_RUNS_DIR,
+        ANALYSES_DIR,
+        EXPRESSION_MOTIONS_DIR,
+        PRESET_REFS_DIR,
+        PRESET_VERIFICATIONS_DIR,
+        INPUTS_DIR,
+        OUTPUTS_DIR,
+    ):
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -137,6 +178,7 @@ def get_workflow_engine() -> WorkflowEngine:
             build_rule_prompt_fn=build_rule_prompt,
             path_to_web_url_fn=path_to_web_url,
             fetch_muse_media_fn=_fetch_muse_media_live,
+            prepare_remix_fn=_prepare_remix,
             load_muse_media_cache_fn=_load_muse_media_cache,
             plugins=PLUGINS,
             expression_motions=get_expression_motions(),
@@ -188,6 +230,9 @@ def load_settings() -> dict:
         "muse2api_key": os.environ.get("MUSE2API_KEY", ""),
         "gemini_cli_bin": os.environ.get("AGY_CLI_BIN", os.environ.get("GEMINI_CLI_BIN", "agy")),
         "gemini_model": os.environ.get("AGY_MODEL", os.environ.get("GEMINI_MODEL", "gemini-4-neon-medium")),
+        "auto_extract_viral_assets": True,
+        "auto_verify_viral_assets": False,
+        "verify_video_model": "muse-video-2.0",
         "default_sync_prompt": (
             "请查找并读取你之前生成保存的抖音爆款视频 Markdown（.md）文档，把文档里所有爆款视频的"
             "完整 Markdown 内容（包含标题、点赞/爆点说明和完整抖音链接 https://v.douyin.com/... 或 "
@@ -208,12 +253,15 @@ def load_settings() -> dict:
 
 def save_settings(updates: dict) -> dict:
     cur = load_settings()
-    for key in ("muse2api_base_url", "muse2api_key", "gemini_cli_bin", "gemini_model", "default_sync_prompt"):
+    for key in ("muse2api_base_url", "muse2api_key", "gemini_cli_bin", "gemini_model", "default_sync_prompt", "verify_video_model"):
         if key in updates and isinstance(updates[key], str):
             val = updates[key].strip()
             if key == "muse2api_key" and not val:
                 continue
             cur[key] = val
+    for bkey in ("auto_extract_viral_assets", "auto_verify_viral_assets"):
+        if bkey in updates and isinstance(updates[bkey], bool):
+            cur[bkey] = updates[bkey]
     if os.getenv("MUSEFLOW_MANAGED"):
         cur.pop("muse2api_base_url", None)
         cur.pop("muse2api_key", None)
@@ -280,15 +328,37 @@ def _hydrate_character_pack(item: dict, packs: dict) -> dict:
         if tp and Path(tp).exists():
             tiles.append({**t, "preview_url": path_to_web_url(tp)})
     merged["expression_tiles"] = tiles
+    raw_body_refs = pack.get("body_ref_paths") or merged.get("body_ref_paths") or {}
+    if isinstance(raw_body_refs, dict):
+        valid_body_refs = {
+            str(k): str(v)
+            for k, v in raw_body_refs.items()
+            if v and Path(str(v)).exists()
+        }
+        merged["body_ref_paths"] = valid_body_refs
+        merged["body_ref_urls"] = {k: path_to_web_url(v) for k, v in valid_body_refs.items()}
+    else:
+        merged["body_ref_paths"] = {}
+        merged["body_ref_urls"] = {}
     return merged
 
 
 def list_all_characters() -> list[dict]:
     packs = load_character_packs()
-    items: list[dict] = []
+    custom_preferred: list[dict] = []
+    custom_other: list[dict] = []
+    for c in load_state().get("characters", []):
+        if Path(c.get("path", "")).exists():
+            hydrated = _hydrate_character_pack(c, packs)
+            if hydrated.get("is_preferred"):
+                custom_preferred.append(hydrated)
+            else:
+                custom_other.append(hydrated)
+
+    defaults: list[dict] = []
     default_opt = RESOURCES_DIR / "default_face_model_opt.jpg"
     if default_opt.exists():
-        items.append(
+        defaults.append(
             _hydrate_character_pack(
                 {
                     "id": "default_base_face",
@@ -307,10 +377,7 @@ def list_all_characters() -> list[dict]:
                 packs,
             )
         )
-    for c in load_state().get("characters", []):
-        if Path(c.get("path", "")).exists():
-            items.append(_hydrate_character_pack(c, packs))
-    return items
+    return custom_preferred + defaults + custom_other
 
 
 def build_rule_prompt(
@@ -339,42 +406,31 @@ def build_rule_prompt(
     vivacity_block = build_natural_vivacity_rule(natural_vivacity, vivacity_level)
     if generation_mode == "similar_type":
         choreo = choreography_text.strip() or (
-            "Design a brand-new original same-genre short dance sequence starring @Image1: open with a "
-            "catchy 2-second close-up smile and cute hand hook, transition smoothly into upbeat rhythmic "
-            "hand gestures and gentle hip sways in mid-shot, and close with a playful wink and heart gesture."
+            "0.0-2.0s: start smoothly into a relaxed opening rhythm with natural direct eye contact (never frozen). "
+            "2.0-7.0s: sparse fluid upper-body groove and at most 1 clear hand move per second with natural blinking. "
+            "Final 1.5s: settle cleanly into a cover-worthy calm smile and slight head tilt (strictly NO goodbye waving)."
         )
         sections = [
             (
-                f"Complete Base-Model Face Lock (@Image1): star the exact same individual from @Image1—"
-                f"tightly lock her exact face shape, facial features (eyebrows, eye shape, nose, philtrum, "
-                f"lips, cheekbones, jawline), teeth shape and dental alignment, smile curvature, and facial "
-                f"expressions strictly to @Image1 ({id_desc}) across every single frame; do not swap her "
-                f"into a different person or over-beautify her into a generic influencer face."
+                f"Spec & Framing Lock: {anti_collage} {aspect_ratio}, {duration} seconds, 720p, 1x real-time speed, "
+                "fixed steady smartphone tripod shot (no scene cuts, no digital zoom, head and body stably in frame, no deep squats). "
+                "Remove all on-screen text, Chinese captions, subtitles, UI overlays, and watermarks completely."
+            ),
+            (
+                f"Identity & Native Hairstyle Lock (@Image1): star the exact adult East Asian woman from @Image1—"
+                f"tightly lock her exact face shape, facial features, teeth, smile, facial expressions, and native hairstyle/bangs "
+                f"strictly to @Image1 ({id_desc}); never invent a conflicting hairstyle or generic influencer face."
             ),
             expr_lock_block,
             vivacity_block,
-            f"{anti_collage} Do not treat any turnaround or reference sheet as frame 0.",
+            f"Outfit & Scene Anchors: {outfit_text.strip()} | Background: {background_text.strip()} (static lived-in environment) | Makeup: {makeup_text.strip()}",
+            f"Sparse Beat Timeline (No Goodbye Waving): {choreo}",
             (
-                f"Format: {aspect_ratio}, {duration} seconds, 720p, with synchronized audio track, and "
-                "remove all on-screen text, Chinese captions, subtitles, UI overlays, and watermarks completely."
+                "Smartphone Imperfection Realism: genuine Douyin smartphone footage with natural shadow grain, faint chroma noise, "
+                "slight motion blur on fast hands, subtle focus breathing, visible skin texture/pores, natural stray hairs, "
+                "realistic fabric folds, and authentic platform compression—never plastic skin smoothing or sterile HD AI studio rendering."
             ),
-            f"Outfit Styling: {outfit_text.strip()}",
-            f"Background & Lighting: {background_text.strip()}",
-            f"Makeup Nuance: {makeup_text.strip()}",
-            f"Original Same-Genre Choreography & Script: {choreo}",
-            (
-                "Authentic Camera Quality Constraint: genuine Douyin beauty-filter front-camera "
-                "smartphone video footage with soft natural brightening, fine shadow grain and faint "
-                "chroma noise, natural motion smear and brief micro-defocus during fast movement or "
-                "proximity changes, subtle focus breathing, slight auto-exposure and white-balance drift, "
-                "light mobile noise-reduction smoothing, and authentic Douyin platform compression "
-                "texture, with natural handheld smartphone camera feel—never a sterile, overly clean, "
-                "plastic HD AI render."
-            ),
-            (
-                "Sound: upbeat, catchy Douyin-style dance music with punchy bass beats tightly "
-                "synchronized to every gesture and rhythm change."
-            ),
+            "Audio & Restrictions: upbeat 124 BPM dance track synced to beats (no lyrics/dialogue); no face drift, no outfit/hair change, no extra fingers, no waving goodbye.",
         ]
         return "\n\n".join(s for s in sections if s)
 
@@ -439,6 +495,8 @@ def path_to_web_url(local_path: str) -> str:
         ("workflow_runs", WORKFLOW_RUNS_DIR.resolve()),
         ("analyses", ANALYSES_DIR.resolve()),
         ("expression_motions", EXPRESSION_MOTIONS_DIR.resolve()),
+        ("preset_refs", PRESET_REFS_DIR.resolve()),
+        ("preset_verifications", PRESET_VERIFICATIONS_DIR.resolve()),
         ("resources", RESOURCES_DIR.resolve()),
     )
     for prefix, base in roots:
@@ -450,14 +508,228 @@ def path_to_web_url(local_path: str) -> str:
     return ""
 
 
+def _hydrate_verification_badge(ver: dict | None) -> dict | None:
+    if not isinstance(ver, dict):
+        return ver
+    out = dict(ver)
+    vp = str(out.get("video_path") or "")
+    sp = str(out.get("qa_sheet_path") or "")
+    out["video_url"] = path_to_web_url(vp) if vp and Path(vp).exists() else ""
+    out["qa_sheet_url"] = path_to_web_url(sp) if sp and Path(sp).exists() else ""
+    return out
+
+
+def _hydrate_style_presets(data: dict) -> dict:
+    out = dict(data)
+    for kind in ("outfits", "backgrounds", "makeups", "expressions", "actions", "cameras"):
+        rows = []
+        for item in (out.get(kind) or []):
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            rp = str(row.get("ref_image_path") or "")
+            row["ref_image_url"] = path_to_web_url(rp) if rp and Path(rp).exists() else ""
+            if isinstance(row.get("verification"), dict):
+                row["verification"] = _hydrate_verification_badge(row["verification"])
+            rows.append(row)
+        out[kind] = rows
+    return out
+
+
+def _hydrate_extracted_assets(ext: dict | None) -> dict | None:
+    if not isinstance(ext, dict):
+        return None
+    out = dict(ext)
+    items_out: dict = {}
+    for k, val in (out.get("items") or {}).items():
+        if isinstance(val, dict):
+            row = dict(val)
+            rp = str(row.get("ref_image_path") or "")
+            row["ref_image_url"] = path_to_web_url(rp) if rp and Path(rp).exists() else ""
+            # 同步素材库中最新验证状态
+            live = PRESETS.get_style_preset(k, str(row.get("id") or ""))
+            if live and isinstance(live.get("verification"), dict):
+                row["verification"] = _hydrate_verification_badge(live["verification"])
+            items_out[k] = row
+    out["items"] = items_out
+    mc = out.get("motion_clip")
+    if isinstance(mc, dict):
+        mc_row = dict(mc)
+        vp = str(mc_row.get("video_path") or "")
+        tp = str(mc_row.get("thumb_path") or "")
+        mc_row["video_url"] = path_to_web_url(vp) if vp and Path(vp).exists() else ""
+        mc_row["thumb_url"] = path_to_web_url(tp) if tp and Path(tp).exists() else ""
+        out["motion_clip"] = mc_row
+    if isinstance(out.get("last_verification"), dict):
+        out["last_verification"] = _hydrate_verification_badge(out["last_verification"])
+    return out
+
+
+# 同一素材的下载后提炼、手动重试及工作流共享互斥锁，避免重复调用模型。
+_PREP_LOCKS = [threading.RLock() for _ in range(64)]
+
+
+def _prep_lock(cid: str):
+    return _PREP_LOCKS[hash(cid) % len(_PREP_LOCKS)]
+
+
+def _update_candidate(cid: str, **fields) -> None:
+    with STATE_LOCK:
+        state = load_state()
+        item = next((x for x in state["candidates"] if x["id"] == cid), None)
+        if item:
+            item.update(fields)
+            save_state(state)
+
+
+def _analyze_candidate(cid: str, force: bool = False) -> tuple[dict, bool]:
+    with _prep_lock(cid):
+        cand = next((x for x in load_state()["candidates"] if x["id"] == cid), None)
+        if not cand or not Path(cand.get("local_video") or "").is_file():
+            raise FileNotFoundError("参考视频不存在，请重新导入")
+        old = cand.get("breakdown") or {}
+        if not force and valid_analysis(old.get("analysis")):
+            return old, True
+        settings = load_settings()
+        _update_candidate(cid, analysis_status="running", analysis_error="")
+        try:
+            report = PLUGINS.invoke("viral_deconstructor", {
+                "video_path": cand["local_video"], "out_dir": str(ANALYSES_DIR / cid),
+                "title": cand.get("title") or cid, "cli_bin": settings["gemini_cli_bin"],
+                "model": settings["gemini_model"],
+            })["breakdown"]
+            _update_candidate(cid, breakdown=report, analysis_status="done", analysis_error="")
+            return report, False
+        except Exception as exc:
+            _update_candidate(cid, analysis_status="failed", analysis_error=str(exc))
+            raise
+
+
+def _extract_candidate_assets_sync(cand_id: str, **kwargs) -> dict:
+    with _prep_lock(cand_id):
+        return _extract_candidate_assets_locked(cand_id, **kwargs)
+
+
+def _extract_candidate_assets_locked(
+    cand_id: str,
+    *,
+    force: bool = False,
+    include: list[str] | None = None,
+    auto_verify: bool = False,
+    verify_model: str = "",
+    character_id: str = "default_base_face",
+    dry_run: bool = False,
+) -> dict:
+    st = load_state()
+    cand = next((c for c in st.get("candidates", []) if c.get("id") == cand_id), None)
+    if not cand or not cand.get("local_video") or not Path(cand["local_video"]).exists():
+        raise FileNotFoundError("未找到已下载完成的爆款视频，请先等待解析下载完成")
+
+    cached = False
+    required = set(include or ("outfits", "makeups", "expressions", "actions"))
+    previous = cand.get("extracted_assets") or {}
+    items = previous.get("items") or {}
+    complete = all(items.get(k, {}).get("id") and PRESETS.get_style_preset(k, items[k]["id"])
+                   for k in required - {"motion_clip"})
+    if "motion_clip" in required:
+        complete = complete and bool(previous.get("motion_clip"))
+    if not force and complete:
+        extracted = cand["extracted_assets"]
+        cached = True
+    else:
+        with STATE_LOCK:
+            s_mark = load_state()
+            t_mark = next((x for x in s_mark.get("candidates", []) if x.get("id") == cand_id), None)
+            if t_mark:
+                t_mark["asset_extract_status"] = "extracting"
+                t_mark["asset_extract_error"] = ""
+                save_state(s_mark)
+        s = load_settings()
+        try:
+            extracted = extract_viral_assets_from_candidate(
+                candidate=cand,
+                presets=PRESETS,
+                expression_motions=get_expression_motions(),
+                refs_dir=PRESET_REFS_DIR,
+                cli_bin=s["gemini_cli_bin"],
+                model=s["gemini_model"],
+                include=include,
+            )
+        except Exception as exc:  # noqa: BLE001
+            with STATE_LOCK:
+                s_err = load_state()
+                t_err = next((x for x in s_err.get("candidates", []) if x.get("id") == cand_id), None)
+                if t_err:
+                    t_err["asset_extract_status"] = "failed"
+                    t_err["asset_extract_error"] = str(exc)
+                    save_state(s_err)
+            raise
+        with STATE_LOCK:
+            s2 = load_state()
+            target = next((x for x in s2.get("candidates", []) if x.get("id") == cand_id), None)
+            if target:
+                if include:
+                    extracted["items"] = {**(previous.get("items") or {}), **extracted["items"]}
+                    extracted["motion_clip"] = extracted.get("motion_clip") or previous.get("motion_clip")
+                target["extracted_assets"] = extracted
+                target["asset_extract_status"] = "done"
+                target["asset_extract_error"] = ""
+                save_state(s2)
+
+    verification = None
+    if auto_verify:
+        verification = get_preset_verifier().start_verification(
+            candidate_id=cand_id,
+            character_id=character_id or "default_base_face",
+            video_model=verify_model or load_settings().get("verify_video_model") or "muse-video-2.0",
+            dry_run=dry_run,
+        )
+
+    return {
+        "cached": cached,
+        "extracted": _hydrate_extracted_assets(extracted),
+        "presets": _hydrate_style_presets(PRESETS.get_style_presets()),
+        "expression_motions": get_expression_motions().list_library(),
+        "verification": verification,
+    }
+
+
+def _prepare_remix(cid: str) -> tuple[dict, dict]:
+    """写词前复用已完成的拆解，尊重用户的自动入库开关。"""
+    report, _ = _analyze_candidate(cid)
+    if load_settings().get("auto_extract_viral_assets", True):
+        assets = _extract_candidate_assets_sync(cid)["extracted"]
+    else:
+        cand = next((x for x in load_state()["candidates"] if x["id"] == cid), {})
+        assets = _hydrate_extracted_assets(cand.get("extracted_assets") or {})
+    return report["analysis"], assets.get("items") or {}
+
+
+def _auto_extract_candidate_bg(cand_id: str) -> None:
+    s = load_settings()
+    if not s.get("auto_extract_viral_assets", True):
+        _update_candidate(cand_id, asset_extract_status="")
+        return
+    try:
+        cli = check_gemini_cli(s["gemini_cli_bin"])
+        if not cli.get("ok"):
+            raise RuntimeError("视觉模型未就绪，请检查设置")
+        _extract_candidate_assets_sync(
+            cand_id,
+            force=False,
+            auto_verify=bool(s.get("auto_verify_viral_assets", False)),
+            verify_model=str(s.get("verify_video_model") or "muse-video-2.0"),
+        )
+    except Exception as exc:
+        _update_candidate(cand_id, asset_extract_status="failed", asset_extract_error=str(exc))
+
+
 def _parse_candidate_worker(cand_id: str) -> None:
     st = load_state()
     cand = next((c for c in st["candidates"] if c["id"] == cand_id), None)
     if not cand:
         return
-    cand["status"] = "downloading"
-    cand["error"] = ""
-    save_state(st)
+    _update_candidate(cand_id, status="downloading", error="")
 
     try:
         res = parse_and_download_douyin(cand["url"], INPUTS_DIR)
@@ -477,17 +749,21 @@ def _parse_candidate_worker(cand_id: str) -> None:
             item = next((c for c in s2["candidates"] if c["id"] == cand_id), None)
             if item:
                 item["status"] = "ready"
+                item["asset_extract_status"] = "extracting" if load_settings().get("auto_extract_viral_assets", True) else ""
                 item["aweme_id"] = res["aweme_id"]
                 item["author"] = res["author"]
                 item["title"] = res["desc"] or item["url"]
                 item["hashtags"] = res["hashtags"]
                 item["likes"] = res["likes"]
                 item["duration"] = summary["duration"] or res["duration"]
+                item["aspect_ratio"] = summary["aspect_ratio"]
                 item["resolution"] = summary["resolution"]
                 item["local_video"] = str(vid_path)
                 item["sheet_path"] = str(sheet_path)
                 item["error"] = ""
                 save_state(s2)
+        # 下载完成后按配置全自动提炼表情、动作、服装、妆容入素材库（可选自动发起参考验证）
+        _auto_extract_candidate_bg(cand_id)
     except Exception as exc:  # noqa: BLE001
         with STATE_LOCK:
             s2 = load_state()
@@ -1324,6 +1600,8 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             "workflow_runs": WORKFLOW_RUNS_DIR.resolve(),
             "analyses": ANALYSES_DIR.resolve(),
             "expression_motions": EXPRESSION_MOTIONS_DIR.resolve(),
+            "preset_refs": PRESET_REFS_DIR.resolve(),
+            "preset_verifications": PRESET_VERIFICATIONS_DIR.resolve(),
             "resources": RESOURCES_DIR.resolve(),
         }
         base = root_map.get(parts[0])
@@ -1376,6 +1654,10 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.FORBIDDEN)
                 return
             self.serve_file(fp)
+            return
+        if path == "/api/daily" and DAILY:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            self.send_json(DAILY.snapshot(query.get("date", [""])[0]))
             return
         if path == "/api/health":
             self.send_json(
@@ -1516,12 +1798,26 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                     "masked_key": mk,
                     "gemini_cli_bin": s["gemini_cli_bin"],
                     "gemini_model": s["gemini_model"],
+                    "auto_extract_viral_assets": bool(s.get("auto_extract_viral_assets", True)),
+                    "auto_verify_viral_assets": bool(s.get("auto_verify_viral_assets", False)),
+                    "verify_video_model": str(s.get("verify_video_model") or "muse-video-2.0"),
                     "default_sync_prompt": s["default_sync_prompt"],
                 }
             )
             return
         if path == "/api/presets":
-            self.send_json(PRESETS.get_style_presets())
+            self.send_json(_hydrate_style_presets(PRESETS.get_style_presets()))
+            return
+        if path == "/api/presets/verifications":
+            self.send_json({"ok": True, "verifications": get_preset_verifier().list_verifications()})
+            return
+        m_ver = re.match(r"^/api/presets/verifications/([^/]+)$", path)
+        if m_ver:
+            ver = get_preset_verifier().get_verification(m_ver.group(1))
+            if not ver:
+                self.send_json({"error": "验证任务不存在"}, status=404)
+                return
+            self.send_json({"ok": True, "verification": ver})
             return
         if path == "/api/prompt/templates":
             self.send_json({"ok": True, "templates": get_default_prompt_templates()})
@@ -1642,6 +1938,8 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                     bd["keyframes_url"] = path_to_web_url(bd.get("keyframes_sheet_path", ""))
                     bd["timeline_url"] = path_to_web_url(bd.get("timeline_sheet_path", ""))
                     row["breakdown"] = bd
+                if isinstance(row.get("extracted_assets"), dict):
+                    row["extracted_assets"] = _hydrate_extracted_assets(row["extracted_assets"])
                 items.append(row)
             self.send_json({"candidates": items, "last_muse_sync": st.get("last_muse_sync")})
             return
@@ -1722,6 +2020,13 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             self.send_json({"error": f"JSON 解析失败: {exc}"}, status=400)
             return
 
+        if path == "/api/daily/pause" and DAILY:
+            if (self.headers.get("X-MuseFlow") != "daily" or type(body.get("paused")) is not bool):
+                self.send_json({"error": "无效的队列控制请求"}, status=400)
+                return
+            DAILY.pause(body["paused"])
+            self.send_json({"ok": True})
+            return
         if path == "/api/workflows":
             wf = PRESETS.create_workflow(body)
             self.send_json({"ok": True, "workflow": wf})
@@ -1837,43 +2142,64 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": str(exc)}, status=400)
             return
 
+        m_cand_extract = re.match(r"^/api/candidates/([^/]+)/extract-assets$", path)
+        if m_cand_extract:
+            cid = m_cand_extract.group(1)
+            try:
+                res = _extract_candidate_assets_sync(
+                    cid,
+                    force=bool(body.get("force", False)),
+                    include=body.get("include") if isinstance(body.get("include"), list) else None,
+                    auto_verify=bool(body.get("auto_verify", False)),
+                    verify_model=str(body.get("verify_model") or "").strip(),
+                    character_id=str(body.get("character_id") or "default_base_face").strip(),
+                    dry_run=bool(body.get("dry_run", False)),
+                )
+                self.send_json({"ok": True, **res})
+            except FileNotFoundError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=404)
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if path == "/api/presets/verify":
+            try:
+                ver = get_preset_verifier().start_verification(
+                    items=body.get("items") if isinstance(body.get("items"), list) else None,
+                    candidate_id=str(body.get("candidate_id") or "").strip(),
+                    character_id=str(body.get("character_id") or "default_base_face").strip(),
+                    video_model=str(body.get("video_model") or "").strip(),
+                    video_resolution=str(body.get("video_resolution") or "720p").strip(),
+                    duration=int(body.get("duration") or 5),
+                    aspect_ratio=str(body.get("aspect_ratio") or "9:16").strip(),
+                    use_motion_video=bool(body.get("use_motion_video", False)),
+                    dry_run=bool(body.get("dry_run", False)),
+                )
+                self.send_json({"ok": True, "verification": ver, "presets": _hydrate_style_presets(PRESETS.get_style_presets())})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            return
+
+        remix = re.fullmatch(r"/api/candidates/([^/]+)/prepare-remix", path)
+        if remix:
+            try:
+                _prepare_remix(remix.group(1))
+                self.send_json({"ok": True})
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, status=422)
+            return
+
         m_cand_analyze = re.match(r"^/api/candidates/([^/]+)/analyze$", path)
         if m_cand_analyze:
             cid = m_cand_analyze.group(1)
-            st = load_state()
-            cand = next((c for c in st.get("candidates", []) if c.get("id") == cid), None)
-            if not cand or not cand.get("local_video") or not Path(cand["local_video"]).exists():
-                self.send_json({"error": "未找到已下载完成的爆款视频，请先等待解析下载完成"}, status=404)
-                return
-            force = bool(body.get("force", False))
-            if not force and isinstance(cand.get("breakdown"), dict) and cand["breakdown"].get("analysis"):
-                bd = dict(cand["breakdown"])
-                bd["keyframes_url"] = path_to_web_url(bd.get("keyframes_sheet_path", ""))
-                bd["timeline_url"] = path_to_web_url(bd.get("timeline_sheet_path", ""))
-                self.send_json({"ok": True, "cached": True, "breakdown": bd})
-                return
-            s = load_settings()
             try:
-                bd = PLUGINS.invoke(
-                    "viral_deconstructor",
-                    {
-                        "video_path": str(cand["local_video"]),
-                        "out_dir": str(ANALYSES_DIR / cid),
-                        "title": str(cand.get("title") or cand.get("id") or "爆款视频"),
-                        "cli_bin": s["gemini_cli_bin"],
-                        "model": s["gemini_model"],
-                    },
-                )["breakdown"]
-                with STATE_LOCK:
-                    s2 = load_state()
-                    target = next((x for x in s2.get("candidates", []) if x.get("id") == cid), None)
-                    if target:
-                        target["breakdown"] = bd
-                        save_state(s2)
+                bd, cached = _analyze_candidate(cid, bool(body.get("force")))
                 bd_out = dict(bd)
                 bd_out["keyframes_url"] = path_to_web_url(bd.get("keyframes_sheet_path", ""))
                 bd_out["timeline_url"] = path_to_web_url(bd.get("timeline_sheet_path", ""))
-                self.send_json({"ok": True, "cached": False, "breakdown": bd_out})
+                self.send_json({"ok": True, "cached": cached, "breakdown": bd_out})
+            except FileNotFoundError as exc:
+                self.send_json({"error": str(exc)}, status=404)
             except PluginDisabledError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, status=403)
             except Exception as exc:  # noqa: BLE001
@@ -1976,7 +2302,7 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             try:
                 kind = str(body.get("kind") or "").strip()
                 rec = PRESETS.add_style_preset(kind, body)
-                self.send_json({"ok": True, "preset": rec, "presets": PRESETS.get_style_presets()})
+                self.send_json({"ok": True, "preset": rec, "presets": _hydrate_style_presets(PRESETS.get_style_presets())})
             except Exception as exc:  # noqa: BLE001
                 self.send_json({"ok": False, "error": str(exc)}, status=400)
             return
@@ -1999,7 +2325,16 @@ class StandaloneHandler(BaseHTTPRequestHandler):
 
         if path == "/api/settings":
             s = save_settings(body)
-            self.send_json({"ok": True, "muse2api_base_url": s["muse2api_base_url"], "gemini_cli_bin": s["gemini_cli_bin"]})
+            self.send_json(
+                {
+                    "ok": True,
+                    "muse2api_base_url": s["muse2api_base_url"],
+                    "gemini_cli_bin": s["gemini_cli_bin"],
+                    "auto_extract_viral_assets": bool(s.get("auto_extract_viral_assets", True)),
+                    "auto_verify_viral_assets": bool(s.get("auto_verify_viral_assets", False)),
+                    "verify_video_model": str(s.get("verify_video_model") or "muse-video-2.0"),
+                }
+            )
             return
 
         if path == "/api/gemini/test":
@@ -2050,6 +2385,7 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             cand = {
                 "id": cid,
                 "source": "local_upload",
+                "asset_extract_status": "extracting" if load_settings().get("auto_extract_viral_assets", True) else "",
                 "url": str(vid_path),
                 "aweme_id": cid,
                 "author": "本地上传",
@@ -2058,6 +2394,7 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 "likes": None,
                 "duration": summary["duration"],
                 "resolution": summary["resolution"],
+                "aspect_ratio": summary["aspect_ratio"],
                 "status": "ready",
                 "selection": "pending",
                 "local_video": str(vid_path),
@@ -2069,6 +2406,7 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 st = load_state()
                 st["candidates"].insert(0, cand)
                 save_state(st)
+            threading.Thread(target=_auto_extract_candidate_bg, args=(cid,), daemon=True).start()
             self.send_json({"ok": True, "candidate": cand})
             return
 
@@ -2111,7 +2449,7 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                     (md_dir / f"muse_sync_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.md").write_text(
                         reply, encoding="utf-8"
                     )
-                created = enqueue_candidates(parsed_items, source="muse_md_sync")
+                created = enqueue_candidates(parsed_items[:5] if body.get("discovery") else parsed_items, source="muse_md_sync")
                 with STATE_LOCK:
                     st = load_state()
                     st["last_muse_sync"] = {
@@ -2247,6 +2585,35 @@ class StandaloneHandler(BaseHTTPRequestHandler):
                 daemon=True,
             ).start()
             self.send_json({"ok": True, "job_id": job_id, "job": job})
+            return
+
+        if path == "/api/characters/import-pack":
+            zip_path_str = str(body.get("zip_path") or "").strip()
+            if not zip_path_str:
+                self.send_json({"error": "请提供人物包 ZIP 路径"}, status=400)
+                return
+            try:
+                res = import_persona_pack_zip(
+                    zip_path=Path(zip_path_str),
+                    characters_dir=CHARACTERS_DIR,
+                    load_state_fn=load_state,
+                    save_state_fn=save_state,
+                    load_packs_fn=load_character_packs,
+                    save_packs_fn=save_character_packs,
+                    path_to_web_url_fn=path_to_web_url,
+                    expression_motions=get_expression_motions(),
+                    character_id=str(body.get("character_id") or "").strip(),
+                    name=str(body.get("name") or "").strip(),
+                    identity_desc=str(body.get("identity_desc") or "").strip(),
+                    identity_summary_zh=str(body.get("identity_summary_zh") or "").strip(),
+                    set_preferred=bool(body.get("set_preferred", True)),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.send_json({"error": f"导入人物包失败: {exc}"}, status=400)
+                return
+            cid = res["character"]["id"]
+            hydrated = next((c for c in list_all_characters() if c["id"] == cid), res["character"])
+            self.send_json({"ok": True, "character": hydrated, "tiles_count": res["tiles_count"], "motion_clip": res["motion_clip"]})
             return
 
         if path == "/api/characters":
@@ -2440,7 +2807,10 @@ class StandaloneHandler(BaseHTTPRequestHandler):
 
         if path == "/api/prompt/preview":
             chars = {c["id"]: c for c in list_all_characters()}
-            char = chars.get(str(body.get("character_id") or "default_base_face")) or next(iter(chars.values()))
+            char = chars.get(str(body.get("character_id") or "default_base_face"))
+            if not char:
+                self.send_json({"error": "指定人物不可用，请重新选择"}, status=422)
+                return
             gen_mode = "similar_type" if str(body.get("generation_mode") or "") == "similar_type" else "exact_replica"
             prompt = build_rule_prompt(
                 character=char,
@@ -2461,7 +2831,10 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             st = load_state()
             cand = next((c for c in st["candidates"] if c["id"] == body.get("candidate_id")), None)
             chars = {c["id"]: c for c in list_all_characters()}
-            char = chars.get(str(body.get("character_id") or "default_base_face")) or next(iter(chars.values()))
+            char = chars.get(str(body.get("character_id") or "default_base_face"))
+            if not char:
+                self.send_json({"error": "指定人物不可用，请重新选择"}, status=422)
+                return
             ref_sheet = Path(cand["sheet_path"]) if (cand and cand.get("sheet_path") and Path(cand["sheet_path"]).exists()) else None
             gen_mode = "similar_type" if str(body.get("generation_mode") or "") == "similar_type" else "exact_replica"
             mode_zh = "复刻类似类型（拆解爆款类型 → 原创脚本）" if gen_mode == "similar_type" else "完整动作复刻"
@@ -2535,7 +2908,10 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             st = load_state()
             cand = next((c for c in st["candidates"] if c["id"] == body.get("candidate_id")), None)
             chars = {c["id"]: c for c in list_all_characters()}
-            char = chars.get(str(body.get("character_id") or "default_base_face")) or next(iter(chars.values()))
+            char = chars.get(str(body.get("character_id") or "default_base_face"))
+            if not char:
+                self.send_json({"error": "指定人物不可用，请重新选择"}, status=422)
+                return
             ref_sheet = Path(cand["sheet_path"]) if (cand and cand.get("sheet_path") and Path(cand["sheet_path"]).exists()) else None
             gen_mode = "similar_type" if str(body.get("generation_mode") or "") == "similar_type" else "exact_replica"
             try:
@@ -2843,7 +3219,7 @@ class StandaloneHandler(BaseHTTPRequestHandler):
             if not ok:
                 self.send_json({"ok": False, "error": err}, status=400)
                 return
-            self.send_json({"ok": True, "presets": PRESETS.get_style_presets()})
+            self.send_json({"ok": True, "presets": _hydrate_style_presets(PRESETS.get_style_presets())})
             return
 
         m_expr_del = re.match(r"^/api/characters/([^/]+)/expression-tiles/([^/]+)$", path)
@@ -2887,8 +3263,19 @@ class StandaloneHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    global DAILY
     ensure_dirs()
     st_boot = load_state()
+    interrupted = False
+    for item in st_boot.get("candidates", []):
+        if item.get("analysis_status") == "running":
+            item.update(analysis_status="failed", analysis_error="服务已重启，请重新拆解")
+            interrupted = True
+        if item.get("asset_extract_status") == "extracting":
+            item.update(asset_extract_status="failed", asset_extract_error="服务已重启，请重新提炼")
+            interrupted = True
+    if interrupted:
+        save_state(st_boot)
     get_workflow_engine()
     # 启动时后台静默预热 Muse 成品视频缓存（若已配置密钥且缓存为空或已过期）
     try:
@@ -2908,6 +3295,8 @@ def main() -> None:
     host = "127.0.0.1"
     port = int(os.environ.get("WORKBENCH_PORT", "18625"))
     srv = ThreadingHTTPServer((host, port), StandaloneHandler)
+    DAILY = DailyBatch(BASE_DIR.parents[1] / "output", get_workflow_engine())
+    threading.Thread(target=DAILY.serve, daemon=True, name="daily-batch").start()
     print(f"[MuseFlow 本地工作室已启动] 仅限本机访问 http://127.0.0.1:{port}/ （强制本地模式 · 禁止上线）", flush=True)
     print(f"[安全策略] 强制本地模型 QA 验收已锁定（禁止人工跳过验收）", flush=True)
     try:

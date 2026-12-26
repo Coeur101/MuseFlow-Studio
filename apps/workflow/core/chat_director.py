@@ -126,16 +126,8 @@ class WorkflowChatDirector:
         douyin_url = links[0] if links else ""
 
         # 判断模式：明确说「复刻 / 只换脸 / 换脸」走 exact_replica；说「同类 / 二创 / 原创 / 穿搭 / 姿势 / 服装 / 风格」走 similar_type
-        wants_similar = any(
-            k in msg
-            for k in ("同类", "二创", "原创", "模仿", "同类型", "拍一条", "穿搭", "服装", "汉服", "国风", "礼服", "甜妹", "手势舞", "姿势", "参考图")
-        )
         wants_replica = any(k in msg for k in ("复刻", "只换脸", "纯换脸", "换脸", "照跳", "逐拍"))
         if wants_replica and not any(k in msg for k in ("同类", "二创", "原创", "同类型")):
-            mode = "exact_replica"
-        elif wants_similar or pinned_costumes or pinned_poses:
-            mode = "similar_type"
-        elif douyin_url or preferred_candidate_id:
             mode = "exact_replica"
         else:
             mode = "similar_type"
@@ -157,16 +149,9 @@ class WorkflowChatDirector:
         elif any(k in msg for k in ("柔和", "温柔", "安静", "清冷")):
             vivacity = "subtle"
 
-        # 决定携带的服装与姿势参考图（若用户已从图库点选，优先用用户点的；否则在同类二创模式下自动从推荐中挑前 count 个）
+        # 外部服装/姿势图库仅在用户主动点选时注入工作流，绝不暗中塞入静态摆拍姿势限制 AI 自然发挥
         chosen_costumes = list(pinned_costumes)
         chosen_poses = list(pinned_poses)
-        if mode == "similar_type":
-            if not chosen_costumes and rec_costumes:
-                chosen_costumes = rec_costumes[:count]
-            if not chosen_poses and rec_poses:
-                chosen_poses = rec_poses[:count]
-        elif not face_only and not chosen_costumes and rec_costumes:
-            chosen_costumes = rec_costumes[:count]
 
         # 严格尊重 auto_launch 开关：默认先创建工作流供用户确认绑定素材与节点，绝不未经确认偷偷扣额度开跑！
         browse_only = any(k in msg for k in ("只找", "先看看", "先推荐", "先挑", "先帮我找", "别开始", "先不跑"))
@@ -176,24 +161,14 @@ class WorkflowChatDirector:
         missing_source_hint = ""
         if mode == "exact_replica" and not douyin_url and not cand:
             should_launch = False
-            missing_source_hint = "您当前尚未选择参考素材视频。请先在上方「参考素材」下拉框点选一条素材视频（或点「传MP4」/ 直接粘贴抖音链接），选好后再发送或点工作流卡片的「一键跑通」。"
+            missing_source_hint = "复刻需要参考视频，请先选片或上传。"
 
         cand_title = (cand.get("title") or cand.get("url") or "") if cand else ""
         if mode == "exact_replica":
-            mode_desc = "爆款复刻（纯净换脸，保留原片服化道与动作）" if face_only else "爆款复刻（防查重换装版）"
-            ref_desc = f"绑定参考素材《{cand_title[:28] or douyin_url[:24]}》" if (cand or douyin_url) else "尚未绑定参考素材"
-            reply = (
-                missing_source_hint
-                or f"已为您编排【{mode_desc}】工作流：人模锁定「{character['name']}」，{ref_desc}，预计抽 {count} 张并由本地模型 6 关验收。"
-            )
+            mode_desc = "仅换脸" if face_only else "复刻换装"
+            reply = missing_source_hint or f"{mode_desc} · {character['name']} · {count} 条"
         else:
-            c_names = "、".join(c["title"][:14] for c in chosen_costumes[:2]) if chosen_costumes else "AI 自动搭配"
-            p_names = "、".join(p["title"][:14] for p in chosen_poses[:2]) if chosen_poses else "AI 自动编舞"
-            ref_part = f"参考素材《{cand_title[:24]}》" if cand_title else ("参考抖音链接" if douyin_url else "无参考视频（纯原创模式）")
-            reply = (
-                f"已为您编排【同类爆款二创】工作流：人模「{character['name']}」，{ref_part}，"
-                f"已匹配参考服装（{c_names}）与参考姿势（{p_names}），预计抽 {count} 张并经本地模型 6 关验收。"
-            )
+            reply = f"同类二创 · {character['name']} · {count} 条"
 
         # 若对标爆款已有深度拆解报告（来自 viral-video-deconstructor skill），自动融入其二创公式与运镜洞察
         bd_brief = ""
@@ -231,14 +206,17 @@ class WorkflowChatDirector:
             raise ValueError("请输入你想生成的视频需求或想法")
 
         chars = self.list_characters()
-        cid = str(body.get("character_id") or "default_base_face").strip()
-        char = next((c for c in chars if c["id"] == cid), None) or (chars[0] if chars else None)
+        default_cid = chars[0]["id"] if chars else "default_base_face"
+        cid = str(body.get("character_id") or default_cid).strip()
+        char = next((c for c in chars if c["id"] == cid), None)
         if not char:
             raise ValueError("当前没有可用基础人模，请先上传人模图片")
 
         st = self.load_state()
         ready_cands = [c for c in st.get("candidates", []) if c.get("status") == "ready"]
         preferred_cand_id = str(body.get("candidate_id") or "").strip()
+        if preferred_cand_id and not extract_douyin_links(message) and not any(c["id"] == preferred_cand_id for c in ready_cands):
+            raise ValueError("指定视频不可用，请重新选择")
         auto_launch = bool(body.get("auto_launch", False))
         use_cli = bool(body.get("use_cli", True))
         dry_run = bool(body.get("dry_run", False))
@@ -273,6 +251,9 @@ class WorkflowChatDirector:
             for item in (prev.get("recommended_poses") or []):
                 if isinstance(item, dict) and item.get("id"):
                     recent_pose_ids.add(str(item["id"]))
+            for item in (prev.get("recommended_motions") or []):
+                if isinstance(item, dict) and item.get("id"):
+                    recent_motion_ids.add(str(item["id"]))
             prev_plan = prev.get("plan") if isinstance(prev.get("plan"), dict) else {}
             for mid in (prev_plan.get("motion_ids") or []):
                 if mid:
@@ -376,11 +357,12 @@ class WorkflowChatDirector:
                         + f"\n【姿势参考库候选（仅作自然人体动作与构图软参考，严禁僵硬摆拍）】\n{pose_brief or '（无）'}\n"
                         + f"\n【表情动作库候选（仅作自然人体微表情节奏软参考，禁止机械照搬）】\n{motion_brief or '（无）'}\n\n"
                         + "编排硬规则：\n"
-                        + "1. 服装库、姿势库与表情动作库只是给你的审美与人体原始自然动作参考，绝对不是完全复刻；必须保证动作松弛流畅、符合人体自然动力学和人类审美。\n"
-                        + "2. 用户说复刻/只换脸时 mode=exact_replica 且默认 face_only=true；用户说同类二创/穿搭/姿势/原创/结合素材二创时 mode=similar_type 且 face_only=false。\n"
-                        + "3. 请先在 video_breakdown_zh 中用 2-3 句中文总结你对素材视频的拆解（机位、节奏、氛围）以及为什么选这套二创搭配。\n"
-                        + "4. 请从上方候选 ID 中真实挑选最合理的 picked_costume_ids（3-6 个，最搭的排最前）、picked_pose_ids（3-6 个）和 picked_motion_ids（3 个自然连贯动作，优先避开标记为最近推过的条目）。\n"
-                        + "5. 只输出符合 Schema 的合法 JSON。"
+                        + "1. 优先贴合已选参考视频的真实穿搭风格、实景光色与稀疏自然节奏，保持当前锁死基础人模的原生发型与骨相，绝不编造冲突发型或僵硬挥手拜拜收尾。\n"
+                        + "2. 外部服装库、姿势库与表情动作库仅作前端备选推荐展示，绝不强行绑定进工作流限制 AI 发挥；动作宁少勿密（每秒最多一个明确手势）。\n"
+                        + "3. 用户说复刻/只换脸时 mode=exact_replica 且默认 face_only=true；用户说同类二创/穿搭/姿势/原创/结合素材二创时 mode=similar_type 且 face_only=false。\n"
+                        + "4. 请先在 video_breakdown_zh 中用 2-3 句中文总结你对素材视频的拆解（构图机位、服化氛围、稀疏节拍亮点）。\n"
+                        + "5. picked_costume_ids / picked_pose_ids / picked_motion_ids 仅用于前端可选推荐，留空数组亦可，绝不硬塞不匹配的外部模板。\n"
+                        + "6. 只输出符合 Schema 的合法 JSON。"
                     )
                     raw_reply, cli_meta = _run_cli_headless(
                         cli_bin=cli_bin,
@@ -396,10 +378,6 @@ class WorkflowChatDirector:
                     cli_used = str((cli_meta or {}).get("cli_kind") or cli_kind)
                     plan["reply_zh"] = parsed["reply_zh"].strip()
                     video_breakdown_zh = str(parsed.get("video_breakdown_zh") or "").strip()
-                    if parsed.get("mode") in ("exact_replica", "similar_type"):
-                        plan["mode"] = parsed["mode"]
-                    if isinstance(parsed.get("face_only"), bool):
-                        plan["face_only"] = parsed["face_only"] if plan["mode"] == "exact_replica" else False
                     if isinstance(parsed.get("count"), int):
                         plan["count"] = max(1, min(4, parsed["count"]))
                     if isinstance(parsed.get("duration"), int):
@@ -414,16 +392,12 @@ class WorkflowChatDirector:
                         if ai_cos:
                             seen_c = {x["id"] for x in ai_cos}
                             rec_costumes = (ai_cos + [x for x in costume_pool if x["id"] not in seen_c])[:6]
-                            if not pinned_costumes and (plan["mode"] == "similar_type" or not plan["face_only"]):
-                                plan["costume_refs"] = ai_cos[: plan["count"]]
                     if isinstance(parsed.get("picked_pose_ids"), list):
                         ai_poses = [self.pose_gallery.get_item(str(x)) for x in parsed["picked_pose_ids"]]
                         ai_poses = [x for x in ai_poses if x]
                         if ai_poses:
                             seen_p = {x["id"] for x in ai_poses}
                             rec_poses = (ai_poses + [x for x in pose_pool if x["id"] not in seen_p])[:6]
-                            if not pinned_poses and plan["mode"] == "similar_type":
-                                plan["pose_refs"] = ai_poses[: plan["count"]]
                     if not pinned_motions and isinstance(parsed.get("picked_motion_ids"), list) and self.expression_motions:
                         ai_m = self.expression_motions.get_items_by_ids([str(x) for x in parsed["picked_motion_ids"]])
                         if ai_m:
@@ -431,15 +405,15 @@ class WorkflowChatDirector:
             except Exception as exc:  # noqa: BLE001
                 cli_error = str(exc).splitlines()[0][:180]
 
-        # 若用户已挑选表情动作库胶囊/驱动视频，直接纳入工作流；否则优先用本地 CLI Agent 挑出的自然动作，再回退到历史去重推荐
+        # 仅当用户主动点选表情动作库胶囊/驱动视频时才注入工作流，不再自动叠塞 3 段表情胶囊导致动作僵硬；推荐列表仅作前端备选展示
         chosen_motions = list(pinned_motions)
-        if not chosen_motions and ai_chosen_motions and plan["mode"] == "similar_type":
-            chosen_motions = ai_chosen_motions
-        if not chosen_motions and plan["mode"] == "similar_type" and self.expression_motions:
-            chosen_motions = self.expression_motions.recommend_for_text(
-                message, limit=3, exclude_ids=recent_motion_ids
-            )
         chosen_motion_ids = [m["id"] for m in chosen_motions]
+        if ai_chosen_motions:
+            rec_motions = ai_chosen_motions
+        elif self.expression_motions:
+            rec_motions = self.expression_motions.recommend_for_text(message, limit=3, exclude_ids=recent_motion_ids)
+        else:
+            rec_motions = []
         plan["motion_ids"] = chosen_motion_ids
         plan["motion_names"] = [m["name"] for m in chosen_motions]
         plan["video_model"] = video_model
@@ -485,6 +459,12 @@ class WorkflowChatDirector:
                     "cli_provider": cli_provider,
                     "dry_run": dry_run,
                     "prompt_engine": prompt_engine,
+                    "ai_built": True,
+                    "ai_picked": ai_picked,
+                    "ai_cli_used": cli_used or cli_provider,
+                    "ai_rationale_zh": plan.get("reply_zh") or "",
+                    "ai_video_breakdown_zh": video_breakdown_zh,
+                    "source_user_request": message,
                 }
             )
             wf_node_labels = _summarize_workflow_nodes(created_workflow.get("nodes") or [])
@@ -513,23 +493,12 @@ class WorkflowChatDirector:
             except Exception as exc:  # noqa: BLE001
                 launch_error = str(exc)
 
-        motion_notice = (
-            f"\n已合成动态表情动作连招：{' → '.join(plan['motion_names'])}（彻底替代静态表情图，解除僵硬神态）。"
-            if plan.get("motion_names")
-            else ""
-        )
-        wf_notice = ""
-        if created_workflow:
-            chain_str = " → ".join(wf_node_labels)
-            if started_batch:
-                wf_notice = f"\n已先自动创建并保存工作流「{created_workflow['name']}」（{chain_str}），并已基于该工作流一键启动 {plan['count']} 张抽卡。"
-            else:
-                wf_notice = f"\n已先自动创建并保存工作流「{created_workflow['name']}」（{chain_str}）。您可在下方工作流卡片直接点「一键跑通」，或进入画布微调节点后再跑。"
+        wf_notice = f"\n已启动 {plan['count']} 条视频。" if started_batch else ""
 
         assistant_msg = {
             "id": f"msg_{uuid.uuid4().hex[:8]}",
             "role": "assistant",
-            "text": plan["reply_zh"] + motion_notice + wf_notice + (f"\n（提示：{launch_error}）" if launch_error else ""),
+            "text": plan["reply_zh"] + wf_notice + (f"\n（提示：{launch_error}）" if launch_error else ""),
             "video_breakdown_zh": video_breakdown_zh,
             "ai_picked": ai_picked,
             "cli_used": cli_used,
@@ -537,6 +506,7 @@ class WorkflowChatDirector:
             "plan": plan,
             "recommended_costumes": rec_costumes,
             "recommended_poses": rec_poses,
+            "recommended_motions": rec_motions,
             "workflow_id": created_workflow["id"] if created_workflow else "",
             "workflow_name": created_workflow["name"] if created_workflow else "",
             "workflow_node_labels": wf_node_labels,
@@ -557,6 +527,7 @@ class WorkflowChatDirector:
             "workflow": created_workflow,
             "recommended_costumes": rec_costumes,
             "recommended_poses": rec_poses,
+            "recommended_motions": rec_motions,
             "batch": started_batch,
             "launch_error": launch_error,
         }

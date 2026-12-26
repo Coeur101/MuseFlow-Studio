@@ -190,9 +190,34 @@ class GachaBatchEngine:
         natural_vivacity: bool,
         costume_refs: list[dict] | None = None,
         pose_refs: list[dict] | None = None,
+        candidate_id: str = "",
     ) -> list[dict]:
-        """按模式为每张抽卡自动规划差异化配方（复刻模式默认纯净换脸微调活人神态；同类二创自动搭配高转化五维组合）。"""
-        bundle = self.presets.get_style_presets()
+        """按模式为每张抽卡自动规划差异化配方（优先贴合已选参考视频，不让旧视频预设劫持其他选题）。"""
+        def _eligible_preset(item: dict) -> bool:
+            if (item.get("verification") or {}).get("status") == "failed":
+                return False
+            src_type = str(item.get("source_type") or item.get("source") or "")
+            src_cid = str(item.get("source_candidate_id") or "").strip()
+            # 从其他爆款视频提取的专属服化道（如圣诞兔女郎）绝不跨视频自动套用到无关选题，除非用户文案明确点名
+            if src_type == "douyin_viral" and src_cid and src_cid != candidate_id:
+                explicitly_named = any(item.get(k) and str(item[k]) in idea for k in ("name", "tag"))
+                if not explicitly_named:
+                    return False
+            return True
+
+        bundle = {kind: [item for item in rows if _eligible_preset(item)]
+                  for kind, rows in self.presets.get_style_presets().items()
+                  if kind in ("outfits", "backgrounds", "makeups", "expressions", "actions")}
+        # 仅按当前视频匹配度与文本相关度排序，避免单一旧验证条目霸占全部推荐
+        def relevance(item: dict) -> tuple[bool, bool, bool]:
+            same_video = bool(candidate_id and str(item.get("source_candidate_id") or "").strip() == candidate_id)
+            matches = any(item.get(k) and item[k] in idea for k in ("name", "tag"))
+            verified = (item.get("verification") or {}).get("status") == "passed"
+            return same_video, matches, verified
+
+        if mode == "similar_type":
+            for rows in bundle.values():
+                rows.sort(key=relevance, reverse=True)
         outfits = bundle.get("outfits") or []
         bgs = bundle.get("backgrounds") or []
         makeups = bundle.get("makeups") or []
@@ -224,8 +249,8 @@ class GachaBatchEngine:
             if not rel or not self.pose_gallery:
                 return ""
             try:
-                safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", rel.lstrip("/"))
-                cand = self.pose_gallery.asset_cache_dir / f"{Path(safe).stem}_muse.jpg"
+                safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", rel.strip("/"))
+                cand = self.pose_gallery.muse_jpg_dir / f"{safe}.jpg"
                 return str(cand) if cand.exists() and cand.stat().st_size > 100 else ""
             except Exception:  # noqa: BLE001
                 return ""
@@ -300,15 +325,62 @@ class GachaBatchEngine:
                     o = _pick(outfits, idx)
                     b = _pick(bgs, idx)
                     m = _pick(makeups, idx)
-                    o_txt = (c_ref.get("prompt_hint") if c_ref else "") or str(overrides.get("outfit") or "").strip() or o.get("prompt", "")
-                    o_lbl = (str(c_ref.get("title") or "")[:16] if c_ref else "") or str(overrides.get("outfit_label") or "").strip() or o.get("tag") or o.get("name", "")[:14]
-                    b_txt = str(overrides.get("background") or "").strip() or b.get("prompt", "")
-                    b_lbl = str(overrides.get("background_label") or "").strip() or b.get("tag") or b.get("name", "")[:12]
-                    m_txt = str(overrides.get("makeup") or "").strip() or m.get("prompt", "")
+
+                    def _preset_src(item: dict) -> str:
+                        st_val = str(item.get("source_type") or item.get("source") or "")
+                        if st_val == "douyin_viral" or str(item.get("id") or "").startswith("viral_"):
+                            return "viral_extract"
+                        return "preset"
+
+                    ov_o = str(overrides.get("outfit") or "").strip()
+                    ov_b = str(overrides.get("background") or "").strip()
+                    ov_m = str(overrides.get("makeup") or "").strip()
+                    c_hint = str(c_ref.get("prompt_hint") or "").strip() if c_ref else ""
+
+                    if c_ref and c_hint:
+                        o_txt = c_hint
+                        o_lbl = str(c_ref.get("title") or "")[:18] or "图库服装参考"
+                        o_pid = ""
+                        o_src = "gallery_ref"
+                    elif ov_o:
+                        o_txt = ov_o
+                        o_lbl = str(overrides.get("outfit_label") or "").strip() or "自定义穿搭"
+                        o_pid = str(overrides.get("outfit_preset_id") or "").strip()
+                        o_src = str(overrides.get("outfit_source") or "").strip() or ("preset" if o_pid else "custom")
+                    else:
+                        o_txt = o.get("prompt", "")
+                        o_lbl = o.get("name") or o.get("tag") or "内置穿搭"
+                        o_pid = str(o.get("id") or "")
+                        o_src = _preset_src(o)
+
+                    if ov_b:
+                        b_txt = ov_b
+                        b_lbl = str(overrides.get("background_label") or "").strip() or "自定义背景"
+                        b_pid = str(overrides.get("background_preset_id") or "").strip()
+                        b_src = str(overrides.get("background_source") or "").strip() or ("preset" if b_pid else "custom")
+                    else:
+                        b_txt = b.get("prompt", "")
+                        b_lbl = b.get("name") or b.get("tag") or "内置背景"
+                        b_pid = str(b.get("id") or "")
+                        b_src = _preset_src(b)
+
+                    if ov_m:
+                        m_txt = ov_m
+                        m_lbl = str(overrides.get("makeup_label") or "").strip() or "自定义妆容"
+                        m_pid = str(overrides.get("makeup_preset_id") or "").strip()
+                        m_src = str(overrides.get("makeup_source") or "").strip() or ("preset" if m_pid else "custom")
+                    else:
+                        m_txt = m.get("prompt", "")
+                        m_lbl = m.get("name") or m.get("tag") or "内置妆容"
+                        m_pid = str(m.get("id") or "")
+                        m_src = _preset_src(m)
+
+                    short_o = o_lbl[:12]
+                    short_b = b_lbl[:10]
                     variants.append(
                         {
-                            "title": f"抽卡 #{card_num} · 防查重换装 ({o_lbl} · {b_lbl})",
-                            "summary_tags": ["动作复刻", o_lbl, b_lbl, viv_zh.get(v_lvl, "松弛活人感")],
+                            "title": f"抽卡 #{card_num} · 防查重换装 ({short_o} · {short_b})",
+                            "summary_tags": ["动作复刻", short_o, short_b, viv_zh.get(v_lvl, "松弛活人感")],
                             "face_only": False,
                             "vivacity_level": v_lvl,
                             "natural_vivacity": natural_vivacity,
@@ -316,12 +388,24 @@ class GachaBatchEngine:
                             "selected_tile_ids": manual_tiles,
                             "outfit": o_txt,
                             "outfit_label": o_lbl,
+                            "outfit_preset_id": o_pid,
+                            "outfit_source": o_src,
                             "background": b_txt,
+                            "background_label": b_lbl,
+                            "background_preset_id": b_pid,
+                            "background_source": b_src,
                             "makeup": m_txt,
+                            "makeup_label": m_lbl,
+                            "makeup_preset_id": m_pid,
+                            "makeup_source": m_src,
                             "expression": "",
                             "expression_label": "",
+                            "expression_preset_ids": [],
+                            "expression_source": "",
                             "action": "",
                             "action_label": "",
+                            "action_preset_ids": [],
+                            "action_source": "",
                             "costume_ref_path": c_ref.get("local_jpg", "") if c_ref else "",
                             "costume_ref_rel": c_ref.get("ref_rel", "") if c_ref else "",
                             "costume_ref_label": c_ref.get("title", "") if c_ref else "",
@@ -345,30 +429,129 @@ class GachaBatchEngine:
                 a1 = _pick(actions, idx * 2)
                 a2 = _pick(actions, idx * 2 + 1)
 
-                o_txt = (c_ref.get("prompt_hint") if c_ref else "") or str(overrides.get("outfit") or "").strip() or o.get("prompt", "")
-                o_lbl = (str(c_ref.get("title") or "")[:14] if c_ref else "") or str(overrides.get("outfit_label") or "").strip() or o.get("tag") or o.get("name", "")[:14]
-                b_txt = str(overrides.get("background") or "").strip() or b.get("prompt", "")
-                b_lbl = str(overrides.get("background_label") or "").strip() or b.get("tag") or b.get("name", "")[:12]
-                m_txt = str(overrides.get("makeup") or "").strip() or m.get("prompt", "")
+                def _preset_src_sim(item: dict) -> str:
+                    st_val = str(item.get("source_type") or item.get("source") or "")
+                    if st_val == "douyin_viral" or str(item.get("id") or "").startswith("viral_"):
+                        return "viral_extract"
+                    return "preset"
 
-                e_txt = str(overrides.get("expression") or "").strip() or " ".join(
-                    x for x in (e1.get("prompt", ""), e2.get("prompt", "")) if x
-                )
-                e_lbl = str(overrides.get("expression_label") or "").strip() or " + ".join(
-                    x for x in (e1.get("tag") or e1.get("name", "")[:8], e2.get("tag") or e2.get("name", "")[:8]) if x
-                )
-                a_txt = str(overrides.get("action") or "").strip() or " ".join(
-                    x for x in (a1.get("prompt", ""), a2.get("prompt", "")) if x
-                )
-                a_lbl = str(overrides.get("action_label") or "").strip() or " + ".join(
-                    x for x in (a1.get("tag") or a1.get("name", "")[:8], a2.get("tag") or a2.get("name", "")[:8]) if x
-                )
+                ov_o = str(overrides.get("outfit") or "").strip()
+                ov_b = str(overrides.get("background") or "").strip()
+                ov_m = str(overrides.get("makeup") or "").strip()
+                ov_e = str(overrides.get("expression") or "").strip()
+                ov_a = str(overrides.get("action") or "").strip()
+                c_hint = str(c_ref.get("prompt_hint") or "").strip() if c_ref else ""
+
+                if c_ref and c_hint:
+                    o_txt = c_hint
+                    o_lbl = str(c_ref.get("title") or "")[:18] or "图库服装参考"
+                    o_pid = ""
+                    o_src = "gallery_ref"
+                elif ov_o:
+                    o_txt = ov_o
+                    o_lbl = str(overrides.get("outfit_label") or "").strip() or "自定义穿搭"
+                    o_pid = str(overrides.get("outfit_preset_id") or "").strip()
+                    o_src = str(overrides.get("outfit_source") or "").strip() or ("preset" if o_pid else "custom")
+                elif candidate_id:
+                    o_txt = (
+                        "Match the everyday wearable outfit silhouette, color harmony, and natural fabric drape "
+                        "observed in the reference video (adapted naturally to @Image1's real proportions, zero logos/brands)."
+                    )
+                    o_lbl = "贴合原片实景穿搭"
+                    o_pid = ""
+                    o_src = "video_matched"
+                else:
+                    o_txt = o.get("prompt", "")
+                    o_lbl = o.get("name") or o.get("tag") or "内置穿搭"
+                    o_pid = str(o.get("id") or "")
+                    o_src = _preset_src_sim(o)
+
+                if ov_b:
+                    b_txt = ov_b
+                    b_lbl = str(overrides.get("background_label") or "").strip() or "自定义背景"
+                    b_pid = str(overrides.get("background_preset_id") or "").strip()
+                    b_src = str(overrides.get("background_source") or "").strip() or ("preset" if b_pid else "custom")
+                elif candidate_id:
+                    b_txt = (
+                        "Match the authentic real-world environment type, camera distance, and natural everyday lighting "
+                        "atmosphere observed in the reference video (subtle lived-in details, zero studio gloss, static background)."
+                    )
+                    b_lbl = "贴合原片实景氛围"
+                    b_pid = ""
+                    b_src = "video_matched"
+                else:
+                    b_txt = b.get("prompt", "")
+                    b_lbl = b.get("name") or b.get("tag") or "内置背景"
+                    b_pid = str(b.get("id") or "")
+                    b_src = _preset_src_sim(b)
+
+                if ov_m:
+                    m_txt = ov_m
+                    m_lbl = str(overrides.get("makeup_label") or "").strip() or "自定义妆容"
+                    m_pid = str(overrides.get("makeup_preset_id") or "").strip()
+                    m_src = str(overrides.get("makeup_source") or "").strip() or ("preset" if m_pid else "custom")
+                elif candidate_id:
+                    m_txt = (
+                        "Keep @Image1's exact facial bone structure, natural hairstyle/bangs, and signature clean daily "
+                        "makeup finish unchanged; harmonize skin lighting naturally with the scene."
+                    )
+                    m_lbl = "锁定人模原生妆发"
+                    m_pid = ""
+                    m_src = "video_matched"
+                else:
+                    m_txt = m.get("prompt", "")
+                    m_lbl = m.get("name") or m.get("tag") or "内置妆容"
+                    m_pid = str(m.get("id") or "")
+                    m_src = _preset_src_sim(m)
+
+                if ov_e:
+                    e_txt = ov_e
+                    e_lbl = str(overrides.get("expression_label") or "").strip() or "自定义表情"
+                    e_pids = list(overrides.get("expression_preset_ids") or [])
+                    e_src = str(overrides.get("expression_source") or "").strip() or ("preset" if e_pids else "custom")
+                elif candidate_id:
+                    e_txt = (
+                        "Natural relaxed eye contact, spontaneous blinking, and gentle unforced smiles strictly matching "
+                        "@Image1's authentic smile and teeth; end on a calm cover-worthy gaze without stiff waving."
+                    )
+                    e_lbl = "原片自然神态"
+                    e_pids = []
+                    e_src = "video_matched"
+                else:
+                    picked_e = [x for x in (e1, e2) if x and x.get("prompt")]
+                    e_txt = " ".join(x.get("prompt", "") for x in picked_e)
+                    e_lbl = " + ".join(x.get("tag") or x.get("name", "")[:8] for x in picked_e)
+                    e_pids = [str(x.get("id") or "") for x in picked_e if x.get("id")]
+                    e_src = "viral_extract" if any(_preset_src_sim(x) == "viral_extract" for x in picked_e) else "preset"
+
+                if ov_a:
+                    a_txt = ov_a
+                    a_lbl = str(overrides.get("action_label") or "").strip() or "自定义动作"
+                    a_pids = list(overrides.get("action_preset_ids") or [])
+                    a_src = str(overrides.get("action_source") or "").strip() or ("preset" if a_pids else "custom")
+                elif candidate_id:
+                    a_txt = (
+                        "Follow the sparse natural rhythm and core signature moves of the reference video (at most 1 clear "
+                        "hand move per second, fluid human biomechanics, cover-worthy natural ending pause with NO waving goodbye)."
+                    )
+                    a_lbl = "原片稀疏节奏"
+                    a_pids = []
+                    a_src = "video_matched"
+                else:
+                    picked_a = [x for x in (a1, a2) if x and x.get("prompt")]
+                    a_txt = " ".join(x.get("prompt", "") for x in picked_a)
+                    a_lbl = " + ".join(x.get("tag") or x.get("name", "")[:8] for x in picked_a)
+                    a_pids = [str(x.get("id") or "") for x in picked_a if x.get("id")]
+                    a_src = "viral_extract" if any(_preset_src_sim(x) == "viral_extract" for x in picked_a) else "preset"
+
                 pose_lbl = str(p_ref.get("title") or "")[:14] if p_ref else ""
+                short_o = o_lbl[:12]
+                short_b = b_lbl[:10]
 
                 variants.append(
                     {
-                        "title": f"抽卡 #{card_num} · {o_lbl} · {pose_lbl or b_lbl}",
-                        "summary_tags": [x for x in (o_lbl, b_lbl, pose_lbl, e_lbl, a_lbl) if x][:4],
+                        "title": f"抽卡 #{card_num} · {short_o} · {pose_lbl or short_b}",
+                        "summary_tags": [x for x in (short_o, short_b, pose_lbl, e_lbl, a_lbl) if x][:4],
                         "face_only": False,
                         "vivacity_level": v_lvl,
                         "natural_vivacity": natural_vivacity,
@@ -376,12 +559,24 @@ class GachaBatchEngine:
                         "selected_tile_ids": [],
                         "outfit": o_txt,
                         "outfit_label": o_lbl,
+                        "outfit_preset_id": o_pid,
+                        "outfit_source": o_src,
                         "background": b_txt,
+                        "background_label": b_lbl,
+                        "background_preset_id": b_pid,
+                        "background_source": b_src,
                         "makeup": m_txt,
+                        "makeup_label": m_lbl,
+                        "makeup_preset_id": m_pid,
+                        "makeup_source": m_src,
                         "expression": e_txt,
                         "expression_label": e_lbl,
+                        "expression_preset_ids": e_pids,
+                        "expression_source": e_src,
                         "action": a_txt,
                         "action_label": a_lbl,
+                        "action_preset_ids": a_pids,
+                        "action_source": a_src,
                         "costume_ref_path": c_ref.get("local_jpg", "") if c_ref else "",
                         "costume_ref_rel": c_ref.get("ref_rel", "") if c_ref else "",
                         "costume_ref_label": c_ref.get("title", "") if c_ref else "",
@@ -471,22 +666,42 @@ class GachaBatchEngine:
                     "face_only": face_only,
                     "outfit": variant.get("outfit") or "",
                     "outfit_label": variant.get("outfit_label") or "",
+                    "outfit_preset_id": variant.get("outfit_preset_id") or "",
+                    "outfit_source": variant.get("outfit_source") or "",
                     "background": variant.get("background") or "",
+                    "background_label": variant.get("background_label") or "",
+                    "background_preset_id": variant.get("background_preset_id") or "",
+                    "background_source": variant.get("background_source") or "",
                     "makeup": variant.get("makeup") or "",
+                    "makeup_label": variant.get("makeup_label") or "",
+                    "makeup_preset_id": variant.get("makeup_preset_id") or "",
+                    "makeup_source": variant.get("makeup_source") or "",
                     "expression": variant.get("expression") or "",
                     "expression_label": variant.get("expression_label") or "",
+                    "expression_preset_ids": list(variant.get("expression_preset_ids") or []),
+                    "expression_source": variant.get("expression_source") or "",
                     "action": variant.get("action") or "",
                     "action_label": variant.get("action_label") or "",
+                    "action_preset_ids": list(variant.get("action_preset_ids") or []),
+                    "action_source": variant.get("action_source") or "",
                     "costume_ref_path": variant.get("costume_ref_path") or "",
                     "costume_ref_rel": variant.get("costume_ref_rel") or "",
                     "costume_ref_label": variant.get("costume_ref_label") or "",
+                    "costume_thumb_url": variant.get("costume_thumb_url") or "",
                     "pose_ref_path": variant.get("pose_ref_path") or "",
                     "pose_ref_rel": variant.get("pose_ref_rel") or "",
                     "pose_ref_label": variant.get("pose_ref_label") or "",
+                    "pose_thumb_url": variant.get("pose_thumb_url") or "",
                     "motion_ids": list(variant.get("motion_ids") or []),
                     "choreography_note": variant.get("choreography_note") or "",
                     "duration": int(variant.get("duration") or 10),
                     "aspect_ratio": variant.get("aspect_ratio") or "9:16",
+                    "ai_built": bool(variant.get("ai_built", False)),
+                    "ai_picked": bool(variant.get("ai_picked", False)),
+                    "ai_cli_used": str(variant.get("ai_cli_used") or ""),
+                    "ai_rationale_zh": str(variant.get("ai_rationale_zh") or ""),
+                    "ai_video_breakdown_zh": str(variant.get("ai_video_breakdown_zh") or ""),
+                    "source_user_request": str(variant.get("source_user_request") or ""),
                 },
             }
         )
@@ -606,8 +821,9 @@ class GachaBatchEngine:
         mode = "similar_type" if str(body.get("mode") or body.get("generation_mode") or "") == "similar_type" else "exact_replica"
         face_only = bool(body.get("face_only", True)) if mode != "similar_type" else False
         chars = self.list_characters()
-        cid = str(body.get("character_id") or "default_base_face").strip()
-        char = next((c for c in chars if c["id"] == cid), None) or (chars[0] if chars else None)
+        default_cid = chars[0]["id"] if chars else "default_base_face"
+        cid = str(body.get("character_id") or default_cid).strip()
+        char = next((c for c in chars if c["id"] == cid), None)
         if not char:
             raise ValueError("未找到可用的基础人模，请先上传人模图片。")
 
@@ -619,6 +835,8 @@ class GachaBatchEngine:
 
         st = self.load_state()
         cand = next((c for c in st.get("candidates", []) if c.get("id") == candidate_id), None) if candidate_id else None
+        if candidate_id and (not cand or cand.get("status") != "ready"):
+            raise ValueError("指定视频不可用，请重新选择")
         source_title = (
             (cand.get("title") or cand.get("url") or "爆款参考视频")
             if cand
@@ -648,8 +866,23 @@ class GachaBatchEngine:
         costume_refs = body.get("costume_refs") if isinstance(body.get("costume_refs"), list) else []
         pose_refs = body.get("pose_refs") if isinstance(body.get("pose_refs"), list) else []
         motion_ids = [str(x).strip() for x in (body.get("motion_ids") or []) if str(x).strip()]
-        if not motion_ids and mode == "similar_type" and self.expression_motions:
-            motion_ids = [m["id"] for m in self.expression_motions.recommend_for_text(idea, limit=3)]
+        if mode == "similar_type" and cand:
+            overrides = dict(overrides)
+            for kind, field in (("outfits", "outfit"), ("makeups", "makeup"),
+                                ("expressions", "expression"), ("actions", "action")):
+                item = ((cand.get("extracted_assets") or {}).get("items") or {}).get(kind)
+                if not item or overrides.get(field) or (field == "outfit" and costume_refs):
+                    continue
+                live = self.presets.get_style_preset(kind, item["id"])
+                if not live or (live.get("verification") or {}).get("status") == "failed":
+                    continue
+                overrides[field] = "Reinterpret this styling or movement cue with original details: " + live["prompt"]
+                overrides[field + "_label"] = live["name"]
+                overrides[field + "_source"] = "viral_extract"
+                if field in ("expression", "action"):
+                    overrides[field + "_preset_ids"] = [live["id"]]
+                else:
+                    overrides[field + "_preset_id"] = live["id"]
         if costume_refs and mode != "similar_type":
             face_only = False
 
@@ -666,10 +899,17 @@ class GachaBatchEngine:
             natural_vivacity=natural_vivacity,
             costume_refs=costume_refs,
             pose_refs=pose_refs,
+            candidate_id=candidate_id,
         )[0]
         base_variant["motion_ids"] = motion_ids
         base_variant["video_model"] = v_opts["video_model"]
         base_variant["video_resolution"] = v_opts["video_resolution"]
+        base_variant["ai_built"] = bool(body.get("ai_built", False))
+        base_variant["ai_picked"] = bool(body.get("ai_picked", False))
+        base_variant["ai_cli_used"] = str(body.get("ai_cli_used") or "")
+        base_variant["ai_rationale_zh"] = str(body.get("ai_rationale_zh") or "")
+        base_variant["ai_video_breakdown_zh"] = str(body.get("ai_video_breakdown_zh") or "")
+        base_variant["source_user_request"] = str(body.get("source_user_request") or "")
 
         nodes, edges = self._build_card_graph(
             mode=mode,
@@ -685,9 +925,9 @@ class GachaBatchEngine:
 
         mode_tag = "同类二创" if mode == "similar_type" else ("爆款复刻·仅换脸" if face_only else "爆款复刻·换装")
         short_subject = re.sub(r"\s+", " ", source_title).strip()[:18] or mode_tag
-        wf_name = str(body.get("workflow_name") or "").strip() or f"AI建流 · {mode_tag} · {short_subject}"
+        wf_name = str(body.get("workflow_name") or "").strip() or f"{mode_tag} · {short_subject}"
         wf_desc = str(body.get("workflow_description") or "").strip() or (
-            f"由 AI 自动编排并持久化：人模={char['name']}，模式={mode_tag}，时长={duration}s，含强制本地模型 6 关 QA 与 iPhone 18 Pro 封装。"
+            f"{char['name']} · {mode_tag} · {duration}s"
         )
         raw_tags = body.get("tags") if isinstance(body.get("tags"), list) else ["AI建流", mode_tag]
         wf = self.presets.create_workflow(
@@ -729,7 +969,7 @@ class GachaBatchEngine:
         wf_edges = copy.deepcopy(edges if isinstance(edges, list) and edges else (saved_wf or {}).get("edges") or [])
         if not wf_nodes:
             raise ValueError("当前工作流没有任何节点，无法启动抽卡。")
-        if not _find_node(wf_nodes, "muse_generate") and not _find_node(wf_nodes, "local_model_qa"):
+        if not _find_node(wf_nodes, "muse_generate") or not _find_node(wf_nodes, "local_model_qa"):
             raise ValueError("该工作流缺少 Muse 生成节点或本地模型 QA 节点，无法一键抽卡跑通。")
 
         resolved_wf_id = (saved_wf or {}).get("id") or workflow_id or ""
@@ -757,8 +997,9 @@ class GachaBatchEngine:
         face_only = bool(style_d.get("face_only", mode != "similar_type")) if mode != "similar_type" else False
 
         chars = self.list_characters()
-        cid = str(face_d.get("character_id") or "default_base_face").strip()
-        char = next((c for c in chars if c["id"] == cid), None) or (chars[0] if chars else None)
+        default_cid = chars[0]["id"] if chars else "default_base_face"
+        cid = str(face_d.get("character_id") or default_cid).strip()
+        char = next((c for c in chars if c["id"] == cid), None)
         if not char:
             raise ValueError("未找到可用的基础人模，请先上传人模图片。")
 
@@ -771,6 +1012,8 @@ class GachaBatchEngine:
 
         st = self.load_state()
         cand = next((c for c in st.get("candidates", []) if c.get("id") == candidate_id), None) if candidate_id else None
+        if candidate_id and (not cand or cand.get("status") != "ready"):
+            raise ValueError("指定视频不可用，请重新选择")
         source_title = (
             (cand.get("title") or cand.get("url") or "爆款参考视频")
             if cand
@@ -800,12 +1043,24 @@ class GachaBatchEngine:
         wf_overrides = {
             "outfit": str(style_d.get("outfit") or "").strip(),
             "outfit_label": str(style_d.get("outfit_label") or "").strip(),
+            "outfit_preset_id": str(style_d.get("outfit_preset_id") or "").strip(),
+            "outfit_source": str(style_d.get("outfit_source") or "").strip(),
             "background": str(style_d.get("background") or "").strip(),
+            "background_label": str(style_d.get("background_label") or "").strip(),
+            "background_preset_id": str(style_d.get("background_preset_id") or "").strip(),
+            "background_source": str(style_d.get("background_source") or "").strip(),
             "makeup": str(style_d.get("makeup") or "").strip(),
+            "makeup_label": str(style_d.get("makeup_label") or "").strip(),
+            "makeup_preset_id": str(style_d.get("makeup_preset_id") or "").strip(),
+            "makeup_source": str(style_d.get("makeup_source") or "").strip(),
             "expression": str(style_d.get("expression") or "").strip(),
             "expression_label": str(style_d.get("expression_label") or "").strip(),
+            "expression_preset_ids": list(style_d.get("expression_preset_ids") or []),
+            "expression_source": str(style_d.get("expression_source") or "").strip(),
             "action": str(style_d.get("action") or "").strip(),
             "action_label": str(style_d.get("action_label") or "").strip(),
+            "action_preset_ids": list(style_d.get("action_preset_ids") or []),
+            "action_source": str(style_d.get("action_source") or "").strip(),
         }
 
         variants = self._build_card_variants(
@@ -821,6 +1076,7 @@ class GachaBatchEngine:
             natural_vivacity=natural_vivacity,
             costume_refs=c_refs,
             pose_refs=p_refs,
+            candidate_id=candidate_id,
         )
 
         # 若工作流自带 costume_ref_path / costume_ref_rel / pose_ref_path / pose_ref_rel，确保保留在变体中
@@ -830,12 +1086,14 @@ class GachaBatchEngine:
                     v["costume_ref_path"] = str(style_d.get("costume_ref_path") or "")
                     v["costume_ref_rel"] = str(style_d.get("costume_ref_rel") or "")
                     v["costume_ref_label"] = str(style_d.get("costume_ref_label") or "")
+                    v["costume_thumb_url"] = str(style_d.get("costume_thumb_url") or "")
         if style_d.get("pose_ref_path") or style_d.get("pose_ref_rel"):
             for v in variants:
                 if not v.get("pose_ref_path") and not v.get("pose_ref_rel"):
                     v["pose_ref_path"] = str(style_d.get("pose_ref_path") or "")
                     v["pose_ref_rel"] = str(style_d.get("pose_ref_rel") or "")
                     v["pose_ref_label"] = str(style_d.get("pose_ref_label") or "")
+                    v["pose_thumb_url"] = str(style_d.get("pose_thumb_url") or "")
 
         effective_motion_ids = [
             str(x).strip()
@@ -888,6 +1146,7 @@ class GachaBatchEngine:
             if cs is not None:
                 csd = cs.setdefault("data", {})
                 csd["generation_mode"] = mode
+                csd["variant_index"] = idx - 1
                 csd["face_only"] = bool(var.get("face_only", face_only))
                 csd["outfit"] = var.get("outfit") or ""
                 csd["outfit_label"] = var.get("outfit_label") or ""
@@ -905,6 +1164,10 @@ class GachaBatchEngine:
                 csd["pose_ref_label"] = var.get("pose_ref_label") or ""
                 csd["motion_ids"] = list(var.get("motion_ids") or [])
                 csd["choreography_note"] = var.get("choreography_note") or idea
+                if mode == "similar_type" and len(variants) > 1:
+                    angles = ("动作细节切入，缓慢拉远", "环境远景切入，跟拍后推近",
+                              "侧面中景切入，借遮挡转场", "固定机位，人物出入画")
+                    csd["choreography_note"] += f"\n本版镜头设计：{angles[idx - 1]}，保留已选人物与造型。"
                 csd["duration"] = int(var.get("duration") or duration)
                 csd["aspect_ratio"] = var.get("aspect_ratio") or aspect_ratio
 
@@ -1212,7 +1475,9 @@ class GachaBatchEngine:
                         c["status"] = "cancelled"
                         c["stage_label"] = "已取消"
                         return
-                    if qa_out and qa_out.get("passed") is True and (qa_out.get("verification") or {}).get("verified_by_local_model") is True:
+                    if (final_run_status == "completed" and qa_out.get("passed") is True
+                            and (qa_out.get("qa") or {}).get("all_gates_passed") is True
+                            and (qa_out.get("verification") or {}).get("verified_by_local_model") is True):
                         c["status"] = "passed"
                         c["stage_label"] = "本地模型 6 关全 PASS · 待您选定"
                         c["qa"] = qa_out.get("qa")

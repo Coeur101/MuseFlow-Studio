@@ -82,6 +82,25 @@ IDENTITY_ANALYSIS_SCHEMA = {
     "required": ["identity_desc_en", "summary_zh"],
 }
 
+FRAME0_DESIGN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "frame0_prompt_en": {
+            "type": "string",
+            "description": "用于调用图生图生成第 0 帧实景定妆照的精炼英文提示词（90-170词），严格锁定新人物脸型、原生发型刘海与自然身材比例，并精准匹配参考视频的穿搭风格、实景光色与构图比例，手机直出自然质感",
+        },
+        "framing_plan_zh": {
+            "type": "string",
+            "description": "中文构图与景别锁定说明（如低机位/平视固定机位、头顶与身体入画比例、匹配的原片穿搭与实景氛围）",
+        },
+        "five_anchors_zh": {
+            "type": "string",
+            "description": "第 0 帧规划好的五锚点摘要（发型、服装、配饰、妆容、鞋履/下装）",
+        },
+    },
+    "required": ["frame0_prompt_en", "framing_plan_zh", "five_anchors_zh"],
+}
+
 NATURAL_VIVACITY_PRESETS: dict[str, str] = {
     "subtle": (
         "De-Stiffening & Natural Living Micro-Dynamics (Subtle): Never freeze her face into a posed ID-photo or stiff "
@@ -483,7 +502,7 @@ def validate_strict_qa_result(
     for gate in REQUIRED_QA_GATES:
         raw_val = str(scores.get(gate) or "").strip()
         upper = raw_val.upper()
-        is_pass = upper.startswith("PASS") and ("FAIL" not in upper.split(" ", 1)[0])
+        is_pass = bool(re.match(r"^PASS(?:\s|$|[-:：])", upper)) and re.search(r"\bFAIL(?:ED)?\b", upper) is None
         if not is_pass:
             failed_gates.append(gate)
         gate_details[gate] = {"passed": is_pass, "raw": raw_val or "MISSING"}
@@ -892,31 +911,57 @@ Extra User Notes: {extra_user_note}
 Return ONLY valid JSON."""
 
 
-DEFAULT_SIMILAR_TYPE_SYSTEM_TEMPLATE = """You are a Muse Video 2.0 viral-genre deconstructor & original dance video prompt engineer. Do NOT modify or create any files.
-MODE: SIMILAR-TYPE ORIGINAL CREATION (ANTI-DUPLICATE — DO NOT replicate the exact video frame-for-frame! Instead DECOMPOSE the viral genre/type formula of `ref_sheet.jpg` and design a BRAND-NEW original video of the same viral genre starring `@Image1` + any attached expression anchors, WITHOUT uploading or referencing `@Video1`!).
+DEFAULT_FRAME0_VIDEO_TEMPLATE = """You are a concise, high-precision Muse Video 2.0 director following the proven Frame-0 Anchor & Sparse-Beat methodology. Do NOT modify or create any files.
+MODE: FULL-AUTO FRAME-0 ANCHORED VIDEO (`@Image1` IS EXACT FRAME 0 — already dressed in the matched outfit inside the matched real-world scene; DO NOT upload or mention `@Video1`!).
 
-Produce a JSON object matching the required output schema with:
-1. `type_breakdown_zh`: detailed Chinese viral genre decomposition covering: (a) 爆款类型/赛道定位, (b) 首帧 0-2s 留人钩子, (c) 节奏与动作结构特点, (d) 机位景别与情绪互动公式, (e) 本次同类原创改编方向（说明保留哪些爆款类型基因、哪些动作/构图做了全新原创，彻底拉开与原片相似度）.
-2. `choreography_zh`: Chinese second-by-second BRAND-NEW original storyboard & dance choreography for a {duration}s same-genre video inspired by the decomposed type (STRICTLY DIFFERENT poses, transitions, and framing from `ref_sheet.jpg`).
-3. `captions_detected`: exact Chinese captions/watermarks seen in `ref_sheet.jpg` (or '无').
-4. `final_prompt`: ONE complete, production-ready English prompt for Muse Video 2.0 image-referenced video generation referencing ONLY `@Image1` (plus `@Image2`/`@Image3` if provided; NEVER mention `@Video1`!) that strictly includes ALL 7 mandatory sections:
-   - Section 1 (Complete Base-Model Face & Multi-Expression Identity Lock + De-Stiffening): star the exact individual from @Image1 (hint: {character_desc}), explicitly stating 'tightly lock her exact face shape, facial features (eyes, eyebrows, aegyo-sal, nose, lips, jawline), teeth shape and alignment, smile curvature, and facial expressions strictly to @Image1 across every single frame' and 'do not over-beautify her into a generic influencer face'.
-     * Multi-Expression Reference Binding: {expression_ref_lock}
-     * De-Stiffening & Living Micro-Dynamics (CRITICAL — avoid stiff ID-photo face): {natural_vivacity_rule}
-   - Section 2 (Anti-Collage): {layout_rule} Explicitly state not to use any turnaround or reference sheet as frame 0.
-   - Section 3 (Format & Cleanliness): Format: {aspect_ratio}, {duration} seconds, 720p, synchronized audio track, and 'Remove all on-screen text, Chinese captions, subtitles, UI overlays, and watermarks completely.'
-   - Section 4 (Genre-Adapted Styling & Setting — Grounded in Natural Human Aesthetics):
-       * Outfit (soft wardrobe aesthetic reference only, NOT rigid 1:1 cloning; ensure natural real-world wearability, fabric drape, and human-flattering taste): {outfit}
-       * Background & Lighting: {background}
-       * Makeup Nuance (without changing bone structure): {makeup}
-       * Expression Direction (organic, relaxed, strictly using @Image1's own face/teeth/smile): {expression}
-   - Section 5 (Original Same-Genre Choreography & Shot Script — Natural Human Biomechanics First): timestamped second-by-second NEW original gestures, poses, camera framing, rhythmic transitions, and cute audience interactions inspired by the decomposed genre (ZERO 1:1 pose copying; treat any pose/action library cues as loose human-motion references only—never stiff, robotic, or deviating from authentic human anatomy and natural aesthetics). Highlight these requested moves/hooks as organic inspiration: {action}
-   - Section 6 (Authentic Douyin Smartphone Quality Hard Constraint): MUST include genuine Douyin beauty-filter front-camera smartphone footage with soft natural brightening, fine shadow grain and faint chroma noise, natural motion smear and brief micro-defocus during fast motion, subtle focus breathing, slight auto-exposure and white-balance drift, mobile noise-reduction smoothing, and authentic Douyin platform compression texture — never a sterile overly clean HD AI render.
-   - Section 7 (Original Same-Genre Audio & Beat Sync): describe an upbeat, catchy dance track style & punchy rhythm matching the decomposed viral genre tightly synced to every move and beat hit.
+CRITICAL DISCIPLINE (LESS IS MORE — KEEP `final_prompt` CONCISE AT 200-340 WORDS TOTAL):
+1. Reference Image = Exact Frame 0: visually inspect `frame0_anchor.jpg` (`@Image1`). List ONLY the 5 visual anchors ACTUALLY visible in `frame0_anchor.jpg` (Hairstyle/Bangs, Outfit, Accessories, Makeup, Lower-body/Shoes) plus 3 Scene Anchors (Background landmarks, Lighting direction, Color tone). NEVER invent any item, accessory, or hairstyle not visible in `frame0_anchor.jpg`!
+2. Composition Before Action: lock a single continuous full-frame {aspect_ratio} vertical smartphone shot ({duration}s, 720p, 1x real-time speed) on a fixed tripod / steady eye-level or low-angle phone position matching `frame0_anchor.jpg` — NO scene cuts, NO digital zoom, NO unplanned camera push. Keep the subject centered with stable head-and-body framing bounds throughout (no deep squats, no head or shoes cropping out of frame; if stepping closer near the end, limit to at most one small step).
+3. Sparse Beat Timeline (Max 1 clear hand move per second — NEVER cram dense poses or stiff choreography):
+   - 0.0-2.0s: start smoothly into the opening groove/hook right away (never stand frozen).
+   - Middle beats: 1 natural movement transition every 1.5-2.0s inspired by `ref_sheet.jpg`'s core rhythm; if using a torso twist + over-the-shoulder glance, split into 3 explicit sub-beats (turn -> brief pause -> glance back). Keep shoulders relaxed, blinking spontaneous, and joints organically fluid.
+   - Final 1.0-1.5s: settle cleanly into a **cover-worthy natural ending** (calm direct eye-contact smile, subtle head tilt, light touch near cheek/chin/hair, or smooth loop-back to opening stance). **STRICTLY FORBID stiff goodbye waving, double-hand waving, or frozen mannequin grins!**
+4. Realism Through Natural Imperfections: raw Douyin smartphone footage — natural shadow grain, faint chroma noise, slight motion blur on fast hands, subtle focus breathing, visible skin texture/pores, natural stray flyaway hairs, realistic fabric creases, lived-in static background; strictly NO plastic skin smoothing, NO studio gloss, NO generic influencer face.
+5. Mandatory Guardrail & Restriction Line: tightly lock her exact face shape, facial features, teeth, smile, facial expressions, and native hairstyle strictly to `@Image1` (and `@Image2` if attached); remove all on-screen text, captions, subtitles, logos, and watermarks completely; no turnaround collage or split-screen; no extra fingers; static background; locked camera.
+6. Audio: concise BPM + genre style matching the vibe (no lyrics, no dialogue).
 
-Historical Pitfalls to Respect:
-{pitfall_lines}
+Produce valid JSON matching the schema:
+- `type_breakdown_zh`: 2-3 concise Chinese sentences summarizing `ref_sheet.jpg`'s framing/rhythm and how `frame0_anchor.jpg` anchors the look.
+- `choreography_zh`: concise Chinese sparse beat timeline (every 1.5-2s, natural cover-worthy ending, zero waving goodbye).
+- `captions_detected`: captions/watermarks detected in `ref_sheet.jpg` (or '无').
+- `final_prompt`: ONE lean, crystal-clear English prompt (200-340 words) following the 6 rules above.
 
+Expression Anchor Note: {expression_ref_lock}
+De-Stiffening Note: {natural_vivacity_rule}
+Layout Rule: {layout_rule}
+Historical Pitfalls: {pitfall_lines}
+Extra Creative Direction: {extra_user_note}
+Return ONLY valid JSON."""
+
+
+DEFAULT_SIMILAR_TYPE_SYSTEM_TEMPLATE = """You are a concise, high-precision Muse Video 2.0 viral-genre director following the Sparse-Beat & Composition-First methodology. Do NOT modify or create any files.
+MODE: SIMILAR-TYPE ORIGINAL VIDEO (starring `@Image1` + optional smile anchor `@Image2`; NEVER mention `@Video1`!).
+
+CRITICAL DISCIPLINE (KEEP `final_prompt` CONCISE AT 220-360 WORDS — NEVER write bloated multi-page essays!):
+1. Identity & Native Hairstyle Lock (`@Image1`): star the exact adult East Asian woman from `face_model.jpg` (`@Image1`, hint: {character_desc}). Tightly lock her exact face shape, facial features (eyebrows, eyes, aegyo-sal, nose, lips, jawline), teeth, smile, facial expressions, AND her exact native hairstyle/bangs strictly to `@Image1` across every frame. NEVER invent a conflicting hairstyle (such as ponytails or buns not in `@Image1`) and NEVER drift into a generic influencer face.
+   - Multi-Expression Anchor: {expression_ref_lock}
+   - Natural Living Micro-Dynamics: {natural_vivacity_rule}
+2. Anti-Collage & Clean Format: {layout_rule} Single continuous full-frame {aspect_ratio} vertical video, {duration} seconds, 720p, 1x real-time speed. Remove all on-screen text, Chinese captions, subtitles, UI overlays, and watermarks completely.
+3. Composition Lock Before Action: fixed steady smartphone/tripod shot matching `ref_sheet.jpg`'s shot scale (no cuts, no digital zoom, no unplanned push-in). Keep head and body stably framed throughout (no deep squats, no head/foot overshoot).
+4. Grounded Styling & Scene Anchors (Match the Reference Video's Real-World Vibe — Zero Hallucinated Items):
+   - Outfit: {outfit}
+   - Background & Lighting (static lived-in real environment, never sterile studio gloss): {background}
+   - Makeup (preserving bone structure and native hair): {makeup}
+   - Expression Direction: {expression}
+5. Sparse Beat Timeline (Max 1 clear hand gesture per second — NEVER cram dense poses or stiff mannequin stances):
+   - 0.0-2.0s: start smoothly into the opening rhythm right away (never stand frozen).
+   - Middle beats: 1 clear natural transition every 1.5-2.0s inspired by `ref_sheet.jpg` and {action}; if turning/glancing over shoulder, split into turn -> brief pause -> glance back.
+   - Final 1.0-1.5s: settle naturally into a cover-worthy ending (warm direct eye-contact smile, slight head tilt, or smooth loop-back). STRICTLY FORBID stiff goodbye waving or double-hand waving!
+6. Imperfection-Driven Douyin Smartphone Realism: raw Douyin smartphone footage with natural shadow grain, faint chroma noise, slight motion blur on fast hands, subtle focus breathing, visible skin texture/pores, natural stray hairs, fabric folds, and authentic platform compression — never plastic smoothing or sterile HD AI studio rendering.
+7. Audio Sync: concise upbeat dance track style & BPM synchronized to the sparse beats (no lyrics or dialogue).
+
+Produce valid JSON matching the schema (`type_breakdown_zh`, `choreography_zh`, `captions_detected`, `final_prompt`).
+Historical Pitfalls: {pitfall_lines}
 Extra User Notes: {extra_user_note}
 Return ONLY valid JSON."""
 
@@ -954,6 +999,91 @@ def _render_system_template(template: str, variables: dict[str, str]) -> str:
     return rendered
 
 
+def design_frame0_prompt_with_gemini(
+    *,
+    cli_bin: str,
+    model: str,
+    face_model_path: Path,
+    character_desc: str,
+    ref_sheet_path: Path | None = None,
+    body_ref_path: Path | None = None,
+    scene_ref_path: Path | None = None,
+    outfit_text: str = "",
+    background_text: str = "",
+    makeup_text: str = "",
+    aspect_ratio: str = "9:16",
+    extra_user_note: str = "",
+    timeout: int = 120,
+    cli_provider: str = "",
+    custom_args_template: str = "",
+    on_event: Callable[[dict], None] | None = None,
+) -> dict:
+    """调用本地 CLI 视觉观察参考视频与新人物画像，生成第 0 帧实景定妆照的精炼英文生图提示词。"""
+    with tempfile.TemporaryDirectory(prefix="agy_frame0_", ignore_cleanup_errors=True) as tmp:
+        work = Path(tmp)
+        refs: list[str] = []
+        seq = 1
+        if face_model_path.exists():
+            dst_face = work / "face_model.jpg"
+            shutil.copy2(face_model_path, dst_face)
+            refs.append(f"{seq}. Primary persona identity portrait (uploaded as @Image1): `{dst_face}`")
+            seq += 1
+        if body_ref_path and body_ref_path.exists():
+            dst_body = work / "body_proportion.jpg"
+            shutil.copy2(body_ref_path, dst_body)
+            refs.append(f"{seq}. Same-person natural body proportion reference (uploaded as @Image2): `{dst_body}`")
+            seq += 1
+        if scene_ref_path and scene_ref_path.exists():
+            dst_scene = work / "scene_vibe_ref.jpg"
+            shutil.copy2(scene_ref_path, dst_scene)
+            refs.append(
+                f"{seq}. Reference video style/setting/outfit vibe frame (uploaded as @Image{seq} — use ONLY for "
+                f"real-world lighting, scene atmosphere, camera shot scale, and wearable outfit inspiration; DISCARD the original person's face/body): `{dst_scene}`"
+            )
+            seq += 1
+        if ref_sheet_path and ref_sheet_path.exists():
+            dst_sheet = work / "ref_sheet.jpg"
+            shutil.copy2(ref_sheet_path, dst_sheet)
+            refs.append(f"{seq}. Target viral video 2fps overview (FOR YOUR ANALYSIS ONLY — NOT uploaded to image gen): `{dst_sheet}`")
+
+        prompt = (
+            "You are a Douyin vertical short-video still-frame director creating the EXACT Frame-0 anchor photo for a video.\n"
+            "Do NOT modify or create any files. First, visually inspect:\n"
+            + "\n".join(refs)
+            + "\n\nDesign a concise, natural English image-editing prompt (`frame0_prompt_en`, 90-170 words) to generate ONE raw smartphone vertical photo "
+            f"({aspect_ratio}) starring the EXACT adult East Asian woman from @Image1 ({character_desc or 'faithful to face_model.jpg'}):\n"
+            "1. STRICT IDENTITY & HAIRSTYLE LOCK: preserve @Image1's exact face shape, eyebrows, eyes, aegyo-sal, nose, lips, skin tone, AND her exact native hairstyle/bangs (NEVER change her hairstyle into a conflicting bun/ponytail unless explicitly requested). Keep natural slim body proportions matching @Image2 if provided.\n"
+            "2. MATCHED REAL-WORLD OUTFIT & SCENE: dress her in a wearable, realistic everyday outfit harmonious with the reference video's vibe and requested direction "
+            f"(Outfit cue: {outfit_text or 'match reference video vibe'}; Background cue: {background_text or 'match reference video real-world setting & lighting'}; Makeup cue: {makeup_text or 'preserve @Image1 clean daily makeup'}). "
+            "Set her in a genuine lived-in real-world environment with natural daylight or warm indoor lighting matching the reference video's mood (zero brands, zero logos, zero text/watermarks).\n"
+            "3. COMPOSITION LOCK: single full-frame portrait, centered, natural standing/relaxed ready-to-move stance facing the camera with warm relaxed eye contact (NO waving hands, NO stiff studio pose). Leave comfortable headroom (~25-30% from top for full-body, or natural chest-up framing matching the reference video) so nothing clips.\n"
+            "4. REALISM THROUGH IMPERFECTIONS: authentic unedited smartphone camera photo, natural shadow grain, real skin pores and texture, loose stray flyaway hairs, realistic fabric folds, slight handheld depth of field — strictly NO plastic airbrushed skin, NO studio glamour lighting, NO collage or split-screen.\n"
+            f"5. Cross-Platform Safety: refer to her as an 'adult East Asian woman' with tasteful everyday fashion wording.\n"
+            f"Extra User Direction: {extra_user_note or '(none)'}\n"
+            "Return ONLY valid JSON matching the schema."
+        )
+        raw_reply, cli_meta = _run_cli_headless(
+            cli_bin=cli_bin,
+            model=model,
+            prompt_text=prompt,
+            work_dir=work,
+            schema=FRAME0_DESIGN_SCHEMA,
+            timeout=timeout,
+            cli_provider=cli_provider,
+            custom_args_template=custom_args_template,
+            on_event=on_event,
+        )
+        obj = _extract_json_block(raw_reply)
+        if obj and isinstance(obj.get("frame0_prompt_en"), str) and obj["frame0_prompt_en"].strip():
+            return {
+                "frame0_prompt_en": obj["frame0_prompt_en"].strip(),
+                "framing_plan_zh": str(obj.get("framing_plan_zh") or "").strip(),
+                "five_anchors_zh": str(obj.get("five_anchors_zh") or "").strip(),
+                "cli_meta": cli_meta,
+            }
+        raise RuntimeError(f"本地 CLI 未返回有效的第 0 帧定妆提示词 JSON: {raw_reply[:300]}")
+
+
 def write_muse_prompt_with_gemini(
     *,
     cli_bin: str,
@@ -978,6 +1108,7 @@ def write_muse_prompt_with_gemini(
     costume_ref_label: str = "",
     pose_ref_path: Path | None = None,
     pose_ref_label: str = "",
+    frame0_image_path: Path | None = None,
     expression_motion_timeline: str = "",
     motion_driver_sheet_path: Path | None = None,
     motion_driver_label: str = "",
@@ -991,23 +1122,31 @@ def write_muse_prompt_with_gemini(
     custom_args_template: str = "",
     on_event: Callable[[dict], None] | None = None,
 ) -> dict:
-    """调用本地 CLI（默认 agy）视觉读取 2fps 拼图、基础人模与多表情细节图，输出完整复刻或同类原创 Muse Video 2.0 提示词。"""
+    """调用本地 CLI（默认 agy）视觉读取 2fps 拼图、第 0 帧定妆图/基础人模与表情参考图，输出精炼高真实感 Muse Video 2.0 提示词。"""
     with tempfile.TemporaryDirectory(prefix="agy_prompt_", ignore_cleanup_errors=True) as tmp:
         work = Path(tmp)
         file_instructions: list[str] = []
         seq = 1
+        use_frame0 = bool(frame0_image_path and frame0_image_path.exists() and generation_mode == "similar_type")
         if ref_sheet_path and ref_sheet_path.exists():
             dst_ref = work / "ref_sheet.jpg"
             shutil.copy2(ref_sheet_path, dst_ref)
             file_instructions.append(f"{seq}. Reference dance 2fps contact sheet: `{dst_ref}`")
             seq += 1
-        if face_model_path.exists():
+        if use_frame0 and frame0_image_path:
+            dst_f0 = work / "frame0_anchor.jpg"
+            shutil.copy2(frame0_image_path, dst_f0)
+            file_instructions.append(
+                f"{seq}. EXACT Frame-0 Real-Scene Anchor Photo (uploaded as @Image1 — inspect EVERY visible detail: hairstyle, outfit, accessories, makeup, lower body/shoes, background & lighting; NEVER write anything not visible here): `{dst_f0}`"
+            )
+            seq += 1
+        elif face_model_path.exists():
             dst_face = work / "face_model.jpg"
             shutil.copy2(face_model_path, dst_face)
             file_instructions.append(f"{seq}. Target base character face model (@Image1): `{dst_face}`")
             seq += 1
-        has_costume_ref = bool(costume_ref_path and costume_ref_path.exists())
-        max_expr = 1 if has_costume_ref else 2
+        has_costume_ref = bool((not use_frame0) and costume_ref_path and costume_ref_path.exists())
+        max_expr = 1 if (has_costume_ref or use_frame0) else 2
         valid_expr_paths = [p for p in (expression_ref_paths or []) if p and p.exists()][:max_expr]
         valid_expr_labels = list(expression_ref_labels or [])
         for idx, ep in enumerate(valid_expr_paths):
@@ -1064,9 +1203,13 @@ def write_muse_prompt_with_gemini(
 
         is_pure_face_swap = generation_mode != "similar_type" and bool(face_only)
         raw_tpl = (system_prompt_template or "").strip() or (
-            DEFAULT_SIMILAR_TYPE_SYSTEM_TEMPLATE
-            if generation_mode == "similar_type"
-            else (DEFAULT_EXACT_REPLICA_FACE_ONLY_TEMPLATE if is_pure_face_swap else DEFAULT_EXACT_REPLICA_SYSTEM_TEMPLATE)
+            DEFAULT_FRAME0_VIDEO_TEMPLATE
+            if use_frame0
+            else (
+                DEFAULT_SIMILAR_TYPE_SYSTEM_TEMPLATE
+                if generation_mode == "similar_type"
+                else (DEFAULT_EXACT_REPLICA_FACE_ONLY_TEMPLATE if is_pure_face_swap else DEFAULT_EXACT_REPLICA_SYSTEM_TEMPLATE)
+            )
         )
         expr_val = (expression_text or "").strip() or "natural sweet confident eye contact strictly matching @Image1's own smile and teeth"
         act_val = (action_text or "").strip() or "(follow mode default)"
@@ -1114,6 +1257,8 @@ def write_muse_prompt_with_gemini(
         )
         # 若用户旧自定义母版中未包含新增占位符，按模式补充确保生效（复刻模式不注入冲突的动作/表情覆盖）
         extra_blocks = []
+        if extra_user_note.strip() and "{extra_user_note}" not in raw_tpl:
+            extra_blocks.append(extra_user_note.strip())
         if expression_motion_timeline.strip():
             extra_blocks.append(
                 "Expression-Action Rhythm & Human-Biomechanics Reference (treat as natural inspiration—NOT rigid 1:1 imitation or a robotic checklist; keep every transition effortless, relaxed, and grounded in authentic human anatomy and aesthetics, softening or blending any beat that would feel stiff or forced):\n"
@@ -1134,6 +1279,14 @@ def write_muse_prompt_with_gemini(
             extra_blocks.append(expr_ref_lock)
         if natural_vivacity and "{natural_vivacity_rule}" not in raw_tpl:
             extra_blocks.append(vivacity_rule)
+        # 源头双平台合规写词约束：避免在 Google Flow 等严格安全模型上误触安全分类器
+        extra_blocks.append(
+            "Cross-Platform Safety Wording Rule: Explicitly refer to the subject as an 'adult East Asian woman' "
+            "(avoid 'girl', 'youthful', or 'innocent'); describe outfits and expressions using tasteful everyday "
+            "fashion terms (prefer 'neckline', 'pleated skirt', 'lightweight fabric', 'playful gentle smile') "
+            "and avoid words that trigger false-positive safety blocks ('bust', 'cleavage', 'sheer', 'lingerie', "
+            "'mini skirt', 'stockings', 'lip-bite', 'sexy')."
+        )
         if extra_blocks:
             body_prompt = body_prompt + "\n\n" + "\n".join(extra_blocks)
         files_block = (
@@ -1284,9 +1437,9 @@ def review_video_with_gemini(
             refs.append(f"{seq}. Same-person full multi-expression reference sheet: `{dst_es}`")
 
         qa4_rule = (
-            "- QA-4: Original same-genre dance flow, viral hook energy, rhythm, and framing faithfully capture the genre style (smooth natural original choreography without awkward freezes)\n"
+            "- QA-4: Original same-genre dance flow, viral hook energy, sparse natural rhythm, and framing bounds (check opening, climax, walk-in, and final frame. Fail copied shot sequences, stiff goodbye waving at the end, head/foot framing overshoot, awkward freezes, or sudden pose jumps)\n"
             if generation_mode == "similar_type"
-            else "- QA-4: Dance gestures, hip pops, timing match `ref_sheet.jpg`\n"
+            else "- QA-4: Dance gestures, hip pops, timing match `ref_sheet.jpg` without framing overshoot or awkward freezes\n"
         )
         vivacity_qa_clause = (
             " AND expressions look genuinely relaxed, candid, and naturally alive (natural eye-crinkle, blinks, organic muscle transition—FAIL if expression looks frozen, stiff, dead-eyed, or like a stiff ID-photo mannequin)"
@@ -1297,7 +1450,7 @@ def review_video_with_gemini(
         qa3_rule = (
             "- QA-3: Clean seamless face-to-neck blending with @Video1's original outfit, background, and lighting faithfully preserved without clipping, haloing, or tearing\n"
             if (generation_mode != "similar_type" and face_only)
-            else "- QA-3: Differentiated outfit, background, and makeup cleanly rendered with no clipping/tearing\n"
+            else "- QA-3: Compare outfit cut, fabric, color, accessories, makeup palette and lighting with the requested targets. Fail unplanned changes across frames, clipping or tearing\n"
         )
 
         qa_prompt = (
@@ -1312,7 +1465,7 @@ def review_video_with_gemini(
             + qa3_rule
             + qa4_rule
             + "- QA-5: Zero leftover Chinese captions/watermarks AND realistic Douyin smartphone texture\n"
-            "- QA-6: Clean five-finger hands, crisp face, no severe flicker or extra limbs\n\n"
+            "- QA-6: Stable physique, head-to-body ratio, shoulder width and limb lengths. Fail warped joints, extra or missing limbs, malformed fingers, face blur or severe flicker\n\n"
             f"Current Prompt Used:\n{current_prompt}\n\n"
             "Set `passed` to true ONLY if ALL 6 gates (QA-1 through QA-6) are PASS. Return ONLY valid JSON matching the required schema."
         )

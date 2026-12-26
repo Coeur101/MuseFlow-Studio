@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
+from .flow_safety import sanitize_prompt_for_flow
 from .video_ops import optimize_video_for_upload
 
 
@@ -44,6 +45,13 @@ def _opener_for(url: str) -> urllib.request.OpenerDirector:
 
 def _to_data_url(path: Path, mime: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
+
+
+def _image_to_data_url(path: Path) -> str:
+    with path.open("rb") as src:
+        signature = src.read(12)
+    mime = "image/png" if signature.startswith(b"\x89PNG") else "image/webp" if signature[8:] == b"WEBP" else "image/jpeg"
+    return _to_data_url(path, mime)
 
 
 OMNI = "gemini-omni-1.2-flash"
@@ -206,6 +214,101 @@ class Muse2APIClient:
                 raise RuntimeError(f"轮询超过 {max_wait} 秒仍未完成 (progress={progress})，请按任务 ID 核查，勿重复提交。")
             time.sleep(poll_interval)
 
+    def generate_frame0_image(
+        self,
+        *,
+        face_path: Path,
+        prompt: str,
+        output_path: Path,
+        body_ref_path: Path | None = None,
+        scene_ref_path: Path | None = None,
+        aspect_ratio: str = "9:16",
+        log_fn: Callable[[str], None] | None = None,
+        poll_interval: int = 5,
+        max_wait: int = 240,
+    ) -> dict:
+        """调用本地 muse2api `/v1/images/edits` 自动生成第 0 帧实景定妆锚点图（人物+匹配穿搭+匹配场景一图锁死）。"""
+        from PIL import Image
+
+        self._require_cfg()
+        emit = log_fn or (lambda _msg: None)
+        ordered_refs: list[Path] = [face_path]
+        seen = {str(face_path.resolve()).lower()}
+        for cand in (body_ref_path, scene_ref_path):
+            if cand and cand.exists():
+                key = str(cand.resolve()).lower()
+                if key not in seen:
+                    ordered_refs.append(cand)
+                    seen.add(key)
+        images_payload = [_image_to_data_url(p) for p in ordered_refs[:3]]
+        emit(
+            f"[第 0 帧定妆] 正在调用 {self.base_url}/v1/images/edits 合成实景定妆锚点图"
+            f"（参考图 {len(images_payload)} 张，画幅 {aspect_ratio}）..."
+        )
+        payload = {
+            "model": "muse-image",
+            "prompt": prompt,
+            "images": images_payload,
+            "aspect_ratio": aspect_ratio,
+            "response_format": "url",
+            "async": True,
+            "timeout": max(60, min(300, int(max_wait))),
+        }
+        resp = self.request_json("/v1/images/edits", method="POST", payload=payload, timeout=120)
+        task_id = str(resp.get("task_id") or resp.get("id") or "").strip()
+        img_url = ""
+        b64_data = ""
+        if task_id and str(resp.get("status") or "").lower() in ("queued", "processing", "running"):
+            emit(f"[第 0 帧定妆] 生图任务已受理 task_id={task_id}，等待出图...")
+            start_ts = time.time()
+            while True:
+                st = self.request_json(f"/v1/images/tasks/{urllib.parse.quote(task_id, safe='')}", timeout=45)
+                status = str(st.get("status") or "").lower()
+                elapsed = int(time.time() - start_ts)
+                if status in ("completed", "succeeded"):
+                    data_arr = st.get("data") or []
+                    if data_arr and isinstance(data_arr[0], dict):
+                        img_url = str(data_arr[0].get("url") or "")
+                        b64_data = str(data_arr[0].get("b64_json") or "")
+                    img_url = img_url or str(st.get("url") or (st.get("result") or {}).get("url") or "")
+                    break
+                if status in ("failed", "error", "cancelled", "canceled"):
+                    raise RuntimeError(f"第 0 帧定妆生图失败: {st.get('error') or '未知错误'}")
+                if elapsed >= max_wait:
+                    raise RuntimeError(f"第 0 帧定妆生图等待超时（>{max_wait}s）")
+                emit(f"[第 0 帧定妆 {elapsed}s] status={status}, progress={st.get('progress')}")
+                time.sleep(poll_interval)
+        else:
+            data_arr = resp.get("data") or []
+            if data_arr and isinstance(data_arr[0], dict):
+                img_url = str(data_arr[0].get("url") or "")
+                b64_data = str(data_arr[0].get("b64_json") or "")
+            img_url = img_url or str(resp.get("url") or "")
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_tmp = output_path.with_suffix(".raw.bin")
+        try:
+            if b64_data:
+                raw_tmp.write_bytes(base64.b64decode(b64_data))
+            elif img_url:
+                full_url = img_url if img_url.startswith("http") else _normalize_url(self.base_url, img_url)
+                self.download_url(full_url, raw_tmp, timeout=120)
+            else:
+                raise RuntimeError(f"第 0 帧定妆接口未返回图片数据: {resp}")
+
+            im = Image.open(raw_tmp).convert("RGB")
+            w, h = im.size
+            if max(w, h) > 1600:
+                scale = 1600 / max(w, h)
+                im = im.resize((int(round(w * scale)), int(round(h * scale))), Image.Resampling.LANCZOS)
+            im.save(output_path, format="JPEG", quality=92, optimize=True)
+        finally:
+            raw_tmp.unlink(missing_ok=True)
+
+        size_bytes = output_path.stat().st_size
+        emit(f"[第 0 帧定妆完成] 已保存 {output_path.name} ({size_bytes} 字节)")
+        return {"task_id": task_id, "output_path": str(output_path), "bytes": size_bytes}
+
     def run_video_edit(
         self,
         *,
@@ -225,6 +328,7 @@ class Muse2APIClient:
         on_task_created: Callable[[str], None] | None = None,
         poll_interval: int = 8,
         max_wait: int = 700,
+        flow_strict_safety: bool = False,
     ) -> dict:
         """提交 POST /v1/videos（支持 @Image1 基础人模 + 动态表情锚点 + 可选图库服装参考图，最多 3 张高清图以保最高画质）。"""
         self._require_cfg()
@@ -286,6 +390,11 @@ class Muse2APIClient:
                 payload["prompt"] = prompt.replace("@Video1", "输入的动作视频")
                 for index in range(1, len(ordered_imgs) + 1):
                     payload["prompt"] = payload["prompt"].replace(f"@Image{index}", f"第{index}张参考图")
+                safe_prompt, hit_notes = sanitize_prompt_for_flow(payload["prompt"], strict=flow_strict_safety)
+                payload["prompt"] = safe_prompt
+                if hit_notes:
+                    mode_lbl = "强降敏重试" if flow_strict_safety else "前置合规降敏"
+                    log_fn(f"[Google Flow {mode_lbl}] 已自动温和改写高危词：{'、'.join(hit_notes)}")
             created = self.request_json("/v1/videos", method="POST", payload=payload, timeout=180)
             task_id = created.get("id")
             if not task_id:
