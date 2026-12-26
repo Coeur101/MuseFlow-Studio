@@ -60,11 +60,11 @@ def request(url, token=""):
         return json.load(response)
 
 
-def acquire_instance():
+def acquire_instance(filename="studio.lock"):
     # 防止两个启动器同时写入同一套任务记录和浏览器配置。
     directory = ROOT / ".runtime"
     directory.mkdir(mode=0o700, exist_ok=True)
-    lock = (directory / "studio.lock").open("a+b")
+    lock = (directory / filename).open("a+b")
     try:
         if os.name == "nt":
             import msvcrt
@@ -109,11 +109,11 @@ def main():
         run()
 
 
-def run():
+def run(*, api_action=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args([] if api_action else None)
     def available(default):
         for port in (default, default + 10000, default + 20000, default + 30000):
             with socket.socket() as sock:
@@ -126,7 +126,8 @@ def run():
 
     api_port, work_port = available(18610), available(18625)
     base, studio = f"http://127.0.0.1:{api_port}", f"http://127.0.0.1:{work_port}"
-    setup()
+    if not api_action:
+        setup()
     token = key()
     env = dict(os.environ, PYTHONUTF8="1", MUSEFLOW_MANAGED="1",
                MUSE2API_HOME=str(API), MUSE2API_PROFILE_ROOT=str(API / "data/profiles"),
@@ -173,8 +174,12 @@ def run():
             raise RuntimeError(f"{cwd.name} 启动超时")
 
     try:
+        if api_action:
+            start(API)
+            return api_action(base, token)
         for cwd in services:
             start(cwd)
+        (ROOT / ".runtime/api.port").write_text(str(api_port), encoding="ascii")
         ids = [m["id"] for m in request(base+"/v1/models", token)["data"]]
         if not {"gemini-omni-1.2-flash","muse-video-2.0"}.issubset(ids) or not request(studio+"/api/settings")["has_api_key"]:
             raise RuntimeError("模型或鉴权检查失败")
