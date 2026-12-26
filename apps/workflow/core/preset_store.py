@@ -550,10 +550,10 @@ DEFAULT_ACTION_PRESETS = [
     {
         "id": "act_spin_pose_outro",
         "tag": "转身定格收尾",
-        "name": "轻盈小半圈转身 + 甜美比耶定格收尾",
+        "name": "轻盈小半圈转身 + 封面眼神定格收尾",
         "prompt": (
             "Finish with a graceful half-turn sway that flares her skirt naturally, landing in a "
-            "centered eye-contact freeze pose with a cute smile and gentle hand wave."
+            "centered cover-worthy eye-contact pause with a relaxed genuine smile and slight head tilt (no waving goodbye)."
         ),
         "builtin": True,
     },
@@ -1049,7 +1049,7 @@ class PresetStore:
                 self._save_styles(data)
             return data
 
-    def add_style_preset(self, kind: str, item: dict) -> dict:
+    def add_style_preset(self, kind: str, item: dict, *, dedupe_by_candidate: bool = False) -> dict:
         if kind not in VALID_STYLE_KINDS:
             raise ValueError(f"不支持的素材库分类: {kind}")
         with self._lock:
@@ -1057,13 +1057,39 @@ class PresetStore:
             name = str(item.get("name") or "").strip()
             if not name:
                 raise ValueError("素材名称不能为空")
-            rec: dict = {
-                "id": f"{kind[:-1]}_{uuid.uuid4().hex[:8]}",
-                "tag": str(item.get("tag") or "自定义").strip()[:12],
-                "name": name,
-                "builtin": False,
-                "created_at": _now_iso(),
-            }
+            src_cand_id = str(item.get("source_candidate_id") or "").strip()
+            existing = None
+            if dedupe_by_candidate and src_cand_id:
+                existing = next(
+                    (
+                        x
+                        for x in data.get(kind, [])
+                        if not x.get("builtin") and str(x.get("source_candidate_id") or "").strip() == src_cand_id
+                    ),
+                    None,
+                )
+            rec: dict = (
+                dict(existing)
+                if existing
+                else {
+                    "id": f"{kind[:-1]}_{uuid.uuid4().hex[:8]}",
+                    "builtin": False,
+                    "created_at": _now_iso(),
+                }
+            )
+            rec["tag"] = str(item.get("tag") or rec.get("tag") or "自定义").strip()[:12]
+            rec["name"] = name
+            rec["updated_at"] = _now_iso()
+            for opt_key in ("summary_zh", "source_candidate_id", "source_title", "source_url", "source_type", "ref_image_path", "beat_arc_zh", "motion_clip_id"):
+                if opt_key in item and item[opt_key] is not None:
+                    val = str(item[opt_key]).strip()
+                    if val:
+                        rec[opt_key] = val
+            if isinstance(item.get("verification"), dict):
+                rec["verification"] = copy.deepcopy(item["verification"])
+            elif "verification" not in rec and src_cand_id:
+                rec["verification"] = {"status": "unverified"}
+
             if kind == "cameras":
                 rec.update(
                     {
@@ -1082,9 +1108,35 @@ class PresetStore:
                 if not prompt:
                     raise ValueError("提示词内容不能为空")
                 rec["prompt"] = prompt
-            data[kind].insert(0, rec)
+
+            if existing:
+                data[kind] = [rec if x.get("id") == existing.get("id") else x for x in data[kind]]
+            else:
+                data[kind].insert(0, rec)
             self._save_styles(data)
             return rec
+
+    def get_style_preset(self, kind: str, preset_id: str) -> dict | None:
+        if kind not in VALID_STYLE_KINDS:
+            return None
+        data = self.get_style_presets()
+        return next((x for x in data.get(kind, []) if x.get("id") == preset_id), None)
+
+    def update_style_preset(self, kind: str, preset_id: str, patch: dict) -> dict | None:
+        if kind not in VALID_STYLE_KINDS:
+            return None
+        with self._lock:
+            data = self.get_style_presets()
+            target = next((x for x in data.get(kind, []) if x.get("id") == preset_id), None)
+            if not target:
+                return None
+            for k, v in (patch or {}).items():
+                if k in ("id", "builtin"):
+                    continue
+                target[k] = copy.deepcopy(v)
+            target["updated_at"] = _now_iso()
+            self._save_styles(data)
+            return copy.deepcopy(target)
 
     def delete_style_preset(self, kind: str, preset_id: str) -> tuple[bool, str]:
         if kind not in VALID_STYLE_KINDS:

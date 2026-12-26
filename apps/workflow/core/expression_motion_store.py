@@ -352,17 +352,18 @@ DEFAULT_EXPRESSION_MOTIONS: list[dict] = [
         "id": "em_inter_wave_outro",
         "kind": "kinetic_preset",
         "category": "自然互动",
-        "name": "温柔回眸挥手收尾",
+        "name": "温柔回眸封面定格",
         "duration_sec": 2.5,
         "energy": "natural",
-        "tags": ["收尾", "挥手", "温柔", "甜笑", "结尾"],
-        "beat_arc_zh": "身体微侧缓停律动 → 眼含暖意直视轻挥手 → 自然微笑定格收尾",
-        "recommended_tile_keywords": ["温柔", "露齿", "甜笑"],
+        "tags": ["收尾", "回眸", "温柔", "甜笑", "结尾", "封面定格"],
+        "beat_arc_zh": "身体微侧缓停律动 → 眼含暖意微偏头直视 → 自然微笑封面定格（禁止挥手）",
+        "recommended_tile_keywords": ["温柔", "浅笑", "自然"],
         "muscle_cue_en": (
-            "Decelerate smoothly out of the dance groove, offering a warm lingering eye-crinkle smile, one relaxed blink, "
-            "and a friendly gentle hand wave toward the viewer as the clip concludes naturally"
+            "Decelerate smoothly out of the groove, settling into a calm cover-worthy eye-contact frame with a gentle "
+            "unforced smile, one natural blink, and a tiny relaxed head tilt as the clip concludes—never perform a stiff "
+            "goodbye wave"
         ),
-        "hand_cue_en": "Soft relaxed small wave near shoulder height with natural finger spacing.",
+        "hand_cue_en": "Keep hands naturally relaxed at her sides, collarbone, or gently grazing her hair/chin; strictly NO waving goodbye.",
         "builtin": True,
     },
 ]
@@ -371,8 +372,8 @@ DEFAULT_EXPRESSION_COMBOS: list[dict] = [
     {
         "id": "combo_sweet_viral",
         "name": "纯欲甜妹 · 3段式爆款连招",
-        "description": "开场抬眼纯欲吸睛 → 中段戳脸歪头杀 → 害羞移目收尾，彻底消除木头脸",
-        "motion_ids": ["em_hook_lookup_pure", "em_sweet_cheek_poke", "em_inter_shy_glance", "em_inter_wave_outro"],
+        "description": "开场抬眼纯欲吸睛 → 中段戳脸歪头杀 → 害羞移目自然封面定格，彻底消除木头脸与机械挥手",
+        "motion_ids": ["em_hook_lookup_pure", "em_sweet_cheek_poke", "em_inter_shy_glance"],
     },
     {
         "id": "combo_gesture_idol",
@@ -395,8 +396,8 @@ DEFAULT_EXPRESSION_COMBOS: list[dict] = [
     {
         "id": "combo_guofeng_soft",
         "name": "国风温柔 · 氛围回眸连招",
-        "description": "呼吸感凝视 → 慢撩发丝浅笑 → 轻托下颌歪头 → 温柔挥手收尾",
-        "motion_ids": ["em_pure_breath_gaze", "em_pure_hair_tuck", "em_pure_chin_rest", "em_inter_wave_outro"],
+        "description": "呼吸感凝视 → 慢撩发丝浅笑 → 轻托下颌歪头自然定格",
+        "motion_ids": ["em_pure_breath_gaze", "em_pure_hair_tuck", "em_pure_chin_rest"],
     },
 ]
 
@@ -683,6 +684,11 @@ class ExpressionMotionStore:
         category: str = "真人驱动视频",
         beat_arc_zh: str = "",
         source_title: str = "",
+        source_candidate_id: str = "",
+        tags: list[str] | None = None,
+        muscle_cue_en: str = "",
+        hand_cue_en: str = "",
+        dedupe_by_candidate: bool = False,
     ) -> dict:
         if not source_video_path.exists():
             raise ValueError("来源视频文件不存在")
@@ -730,22 +736,36 @@ class ExpressionMotionStore:
             "name": (name or f"截取动作 · {source_title[:12]}").strip()[:32],
             "duration_sec": actual_dur,
             "energy": "natural",
-            "tags": ["爆款截取", "真人驱动", "去僵直驱"],
+            "tags": [str(t).strip() for t in (tags or ["爆款截取", "真人驱动", "去僵直驱"]) if str(t).strip()][:6],
             "beat_arc_zh": beat_arc_zh.strip()
             or f"截取自《{source_title[:16] or source_video_path.stem}》{start:.1f}s–{start + actual_dur:.1f}s 真人微表情动作驱动",
             "recommended_tile_keywords": ["露齿", "微笑", "眨眼"],
-            "muscle_cue_en": (
+            "muscle_cue_en": muscle_cue_en.strip()
+            or (
                 "Drive ONLY natural human micro-expression timing, blink cadence, head tilt rhythm, and organic shoulder "
                 "follow-through from @Video1 while strictly locking face identity to @Image1 and replacing outfit/background"
             ),
-            "hand_cue_en": "Follow natural hand and head kinetic flow from @Video1.",
+            "hand_cue_en": hand_cue_en.strip() or "Follow natural hand and head kinetic flow from @Video1.",
             "video_path": str(out_mp4),
             "thumb_path": str(thumb_path),
             "sheet_path": str(sheet_path),
+            "source_candidate_id": source_candidate_id.strip(),
+            "source_title": source_title.strip(),
             "builtin": False,
             "created_at": _now_iso(),
         }
         customs = self._load_custom()
+        if dedupe_by_candidate and source_candidate_id.strip():
+            kept = []
+            for old in customs:
+                if str(old.get("source_candidate_id") or "").strip() == source_candidate_id.strip():
+                    for k in ("video_path", "thumb_path", "sheet_path"):
+                        op = old.get(k)
+                        if op and Path(op).exists():
+                            Path(op).unlink(missing_ok=True)
+                    continue
+                kept.append(old)
+            customs = kept
         customs.insert(0, rec)
         self._save_custom(customs)
         return self._hydrate(rec)
