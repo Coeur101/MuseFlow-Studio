@@ -7,7 +7,9 @@ import {
   ChevronUp,
   Copy,
   Grid2x2,
+  Library,
   Loader2,
+  Pencil,
   Play,
   ShieldAlert,
   ShieldCheck,
@@ -82,13 +84,20 @@ export function NodeInspector({
   onToast,
 }: Props) {
   const [styleTab, setStyleTab] = useState<'outfits' | 'backgrounds' | 'makeups' | 'expressions' | 'actions'>('outfits')
-  const [showRawPrompt, setShowRawPrompt] = useState(false)
+  const [stylePickerOpen, setStylePickerOpen] = useState(false)
+  const [editingDim, setEditingDim] = useState<'outfits' | 'backgrounds' | 'makeups' | 'expressions' | 'actions' | null>(null)
   const [gridPreset, setGridPreset] = useState<'4x2' | '3x2' | '2x2' | '3x3' | '1x1'>('4x2')
   const [uploadingGrid, setUploadingGrid] = useState(false)
   const [analyzingId, setAnalyzingId] = useState(false)
   const [motionItems, setMotionItems] = useState<ExpressionMotionItem[]>([])
   const [motionCombos, setMotionCombos] = useState<ExpressionMotionCombo[]>([])
   const exprGridFileRef = useRef<HTMLInputElement | null>(null)
+
+  // 切换选中节点时自动收起素材库替换抽屉与原地编辑态，避免直接挡住 AI 已选审美配置
+  useEffect(() => {
+    setStylePickerOpen(false)
+    setEditingDim(null)
+  }, [node?.id])
 
   useEffect(() => {
     if (node?.type === 'style_transform' && motionItems.length === 0) {
@@ -107,7 +116,8 @@ export function NodeInspector({
   const patch = (p: Record<string, any>) => onChangeData(node.id, p)
 
   const selectedCand = candidates.find((c) => c.id === d.candidate_id)
-  const selectedChar = characters.find((c) => c.id === (d.character_id || 'default_base_face')) || characters[0]
+  const defaultCharId = characters[0]?.id || 'default_base_face'
+  const selectedChar = characters.find((c) => c.id === (d.character_id || defaultCharId)) || characters[0]
   const out = nodeState?.output
   const providerModelOptions = (() => {
     const p = String(d.cli_provider || 'agy').toLowerCase()
@@ -386,7 +396,7 @@ export function NodeInspector({
               <div>
                 <label htmlFor="nodeinspector-character" className="block text-xs text-muted-foreground mb-1">基础人模</label>
                 <select id="nodeinspector-character"
-                  value={d.character_id || 'default_base_face'}
+                  value={d.character_id || defaultCharId}
                   onChange={(e) => {
                     const ch = characters.find((c) => c.id === e.target.value)
                     patch({
@@ -674,20 +684,192 @@ export function NodeInspector({
               </div>
             </div>
 
-            {/* Mode-Aware Strategy: Pure Face-Swap by default for exact_replica; Full 5-Axis Library for similar_type */}
+            {/* AI 审美与防查重透明化视图：先看清 AI 选了什么和用了什么提示词，再按需展开素材库替换 */}
             {(() => {
               const isSimilar = d.generation_mode === 'similar_type'
               const isFaceOnly = !isSimilar && d.face_only !== false
               const effectiveTab: 'outfits' | 'backgrounds' | 'makeups' | 'expressions' | 'actions' =
                 !isSimilar && (styleTab === 'expressions' || styleTab === 'actions') ? 'outfits' : styleTab
 
-              const exprIds: string[] = Array.isArray(d.expression_preset_ids) ? d.expression_preset_ids : []
-              const actIds: string[] = Array.isArray(d.action_preset_ids) ? d.action_preset_ids : []
               const outfits = stylePresets.outfits || []
               const bgs = stylePresets.backgrounds || []
               const makeups = stylePresets.makeups || []
               const exprs = stylePresets.expressions || []
               const acts = stylePresets.actions || []
+
+              type PresetItem = (typeof outfits)[number]
+              const norm = (s: unknown) => String(s || '').trim().replace(/\s+/g, ' ')
+              const isViralPreset = (item?: PresetItem | null) =>
+                !!item && (item.source_type === 'douyin_viral' || String(item.id || '').startsWith('viral_'))
+
+              // 单选维度溯源（优先 preset_id，兼容旧工作流按实际 prompt 精确反查）
+              const resolveSingle = (
+                list: PresetItem[],
+                presetId: unknown,
+                promptVal: unknown,
+                labelVal: unknown,
+                sourceVal: unknown,
+                galleryRefLabel?: unknown,
+                galleryThumbUrl?: unknown,
+              ) => {
+                const promptText = String(promptVal || '').trim()
+                const pid = String(presetId || '').trim()
+                const explicitSrc = String(sourceVal || '').trim()
+                const matched =
+                  (pid ? list.find((x) => x.id === pid) : undefined) ||
+                  (promptText ? list.find((x) => norm(x.prompt) === norm(promptText)) : undefined)
+
+                let sourceKind: 'gallery_ref' | 'viral_extract' | 'preset' | 'custom' | 'empty' = 'empty'
+                if (explicitSrc === 'gallery_ref' || (!matched && (galleryRefLabel || galleryThumbUrl))) {
+                  sourceKind = 'gallery_ref'
+                } else if (matched) {
+                  sourceKind = isViralPreset(matched) ? 'viral_extract' : 'preset'
+                } else if (promptText) {
+                  sourceKind = 'custom'
+                }
+
+                const title =
+                  sourceKind === 'gallery_ref'
+                    ? String(galleryRefLabel || labelVal || '图库参考图')
+                    : matched
+                      ? matched.name
+                      : String(labelVal || (promptText ? '自定义提示词' : '未配置'))
+
+                return {
+                  sourceKind,
+                  matched,
+                  matchedId: matched?.id || '',
+                  title,
+                  tag: matched?.tag || '',
+                  prompt: promptText,
+                  refImageUrl: String(galleryThumbUrl || matched?.ref_image_url || '').trim(),
+                }
+              }
+
+              // 多选维度溯源（表情/动作：优先 ID 数组，旧工作流按子串匹配反查）
+              const resolveMulti = (
+                list: PresetItem[],
+                presetIdsVal: unknown,
+                promptVal: unknown,
+                labelVal: unknown,
+              ) => {
+                const promptText = String(promptVal || '').trim()
+                const rawIds: string[] = Array.isArray(presetIdsVal) ? presetIdsVal.map(String).filter(Boolean) : []
+                let matchedItems = rawIds.map((id) => list.find((x) => x.id === id)).filter(Boolean) as PresetItem[]
+                if (!matchedItems.length && promptText) {
+                  const pNorm = norm(promptText)
+                  matchedItems = list.filter((x) => {
+                    const xp = norm(x.prompt)
+                    return xp.length >= 12 && pNorm.includes(xp)
+                  })
+                }
+                let sourceKind: 'viral_extract' | 'preset' | 'custom' | 'empty' = 'empty'
+                if (matchedItems.length > 0) {
+                  sourceKind = matchedItems.some((x) => isViralPreset(x)) ? 'viral_extract' : 'preset'
+                } else if (promptText) {
+                  sourceKind = 'custom'
+                }
+                const title =
+                  matchedItems.length > 0
+                    ? matchedItems.map((x) => x.tag || x.name).join(' + ')
+                    : String(labelVal || (promptText ? '自定义提示词' : '未配置'))
+                return {
+                  sourceKind,
+                  matchedItems,
+                  matchedIds: matchedItems.map((x) => x.id),
+                  title,
+                  tag: matchedItems.length > 1 ? `${matchedItems.length}项组合` : (matchedItems[0]?.tag || ''),
+                  prompt: promptText,
+                  refImageUrl: '',
+                }
+              }
+
+              const outfitInfo = resolveSingle(
+                outfits,
+                d.outfit_preset_id,
+                d.outfit,
+                d.outfit_label,
+                d.outfit_source,
+                d.costume_ref_label,
+                d.costume_thumb_url,
+              )
+              const bgInfo = resolveSingle(bgs, d.background_preset_id, d.background, d.background_label, d.background_source)
+              const makeupInfo = resolveSingle(makeups, d.makeup_preset_id, d.makeup, d.makeup_label, d.makeup_source)
+              const exprInfo = resolveMulti(exprs, d.expression_preset_ids, d.expression, d.expression_label)
+              const actionInfo = resolveMulti(acts, d.action_preset_ids, d.action, d.action_label)
+
+              const exprIds: string[] = exprInfo.matchedIds
+              const actIds: string[] = actionInfo.matchedIds
+
+              const renderSourceBadge = (kind: string) => {
+                if (kind === 'gallery_ref') {
+                  return (
+                    <span className="px-1.5 py-0.5 rounded bg-warning/15 text-warning border border-warning/30 text-[10px] font-medium shrink-0">
+                      图库参考图
+                    </span>
+                  )
+                }
+                if (kind === 'viral_extract') {
+                  return (
+                    <span className="px-1.5 py-0.5 rounded bg-success/15 text-success border border-success/30 text-[10px] font-medium shrink-0">
+                      抖音爆款提炼
+                    </span>
+                  )
+                }
+                if (kind === 'preset') {
+                  return (
+                    <span className="px-1.5 py-0.5 rounded bg-info/15 text-info border border-info/30 text-[10px] font-medium shrink-0">
+                      内置库
+                    </span>
+                  )
+                }
+                if (kind === 'custom') {
+                  return (
+                    <span className="px-1.5 py-0.5 rounded bg-foreground/10 text-foreground border border-foreground/20 text-[10px] font-medium shrink-0">
+                      AI / 自定义词
+                    </span>
+                  )
+                }
+                return (
+                  <span className="px-1.5 py-0.5 rounded bg-muted text-muted-foreground border border-border text-[10px] shrink-0">
+                    未设置
+                  </span>
+                )
+              }
+
+              const hasAiCard = Boolean(
+                d.ai_built || d.ai_rationale_zh || d.ai_video_breakdown_zh || d.source_user_request,
+              )
+              const aiDecisionCard = hasAiCard ? (
+                <div className="rounded-xl bg-warning/5 border border-warning/25 p-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-warning inline-flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      AI 审美与防查重决策
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-background border border-warning/20 text-[10px] text-muted-foreground">
+                      {d.ai_picked ? `AI 引擎 · ${String(d.ai_cli_used || 'CLI').toUpperCase()}` : 'AI 规则编排'}
+                    </span>
+                  </div>
+                  {d.source_user_request && (
+                    <div className="text-[11px] text-muted-foreground">
+                      <span className="font-medium text-foreground">原始需求：</span>
+                      <span>{d.source_user_request}</span>
+                    </div>
+                  )}
+                  {d.ai_video_breakdown_zh && (
+                    <div className="rounded-lg bg-background/80 border border-border/70 p-2 text-[11px] text-foreground leading-relaxed">
+                      <div className="text-[10px] font-semibold text-info mb-0.5">视频审美拆解</div>
+                      <div>{d.ai_video_breakdown_zh}</div>
+                    </div>
+                  )}
+                  {d.ai_rationale_zh && (
+                    <div className="text-[11px] text-foreground/90 leading-relaxed whitespace-pre-wrap">
+                      {d.ai_rationale_zh}
+                    </div>
+                  )}
+                </div>
+              ) : null
 
               const pickRandom = () => {
                 const rand = <T,>(arr: T[]) => arr[Math.floor(Math.random() * arr.length)]
@@ -699,15 +881,48 @@ export function NodeInspector({
                 const a2 = acts.length > 1 ? rand(acts.filter((x) => x.id !== a1?.id)) : null
                 const pickedActs = [a1, a2].filter(Boolean) as typeof acts
                 patch({
-                  ...(o ? { outfit_preset_id: o.id, outfit: o.prompt || '', outfit_label: o.name } : {}),
-                  ...(b ? { background_preset_id: b.id, background: b.prompt || '', background_label: b.tag || b.name } : {}),
-                  ...(m ? { makeup_preset_id: m.id, makeup: m.prompt || '', makeup_label: m.tag || m.name } : {}),
-                  ...(isSimilar && e1 ? { expression_preset_ids: [e1.id], expression: e1.prompt || '', expression_label: e1.tag || e1.name } : {}),
+                  ...(o
+                    ? {
+                        outfit_preset_id: o.id,
+                        outfit: o.prompt || '',
+                        outfit_label: o.name,
+                        outfit_source: isViralPreset(o) ? 'viral_extract' : 'preset',
+                        costume_ref_path: '',
+                        costume_ref_rel: '',
+                        costume_ref_label: '',
+                        costume_thumb_url: '',
+                      }
+                    : {}),
+                  ...(b
+                    ? {
+                        background_preset_id: b.id,
+                        background: b.prompt || '',
+                        background_label: b.name,
+                        background_source: isViralPreset(b) ? 'viral_extract' : 'preset',
+                      }
+                    : {}),
+                  ...(m
+                    ? {
+                        makeup_preset_id: m.id,
+                        makeup: m.prompt || '',
+                        makeup_label: m.name,
+                        makeup_source: isViralPreset(m) ? 'viral_extract' : 'preset',
+                      }
+                    : {}),
+                  ...(isSimilar && e1
+                    ? {
+                        expression_preset_ids: [e1.id],
+                        expression: e1.prompt || '',
+                        expression_label: e1.tag || e1.name,
+                        expression_source: isViralPreset(e1) ? 'viral_extract' : 'preset',
+                      }
+                    : {}),
                   ...(isSimilar && pickedActs.length
                     ? {
                         action_preset_ids: pickedActs.map((x) => x.id),
                         action: pickedActs.map((x) => x.prompt || '').join(' '),
                         action_label: pickedActs.map((x) => x.tag || x.name).join(' + '),
+                        action_source: pickedActs.some((x) => isViralPreset(x)) ? 'viral_extract' : 'preset',
                       }
                     : {}),
                 })
@@ -719,19 +934,60 @@ export function NodeInspector({
                 const exists = cur.includes(itemId)
                 const nextIds = exists ? cur.filter((x) => x !== itemId) : [...cur.slice(-2), itemId]
                 const picked = nextIds.map((id) => list.find((x) => x.id === id)).filter(Boolean) as typeof list
+                const src = picked.some((x) => isViralPreset(x)) ? 'viral_extract' : picked.length ? 'preset' : ''
                 if (kind === 'expressions') {
                   patch({
                     expression_preset_ids: nextIds,
                     expression: picked.map((x) => x.prompt || '').join(' '),
                     expression_label: picked.map((x) => x.tag || x.name).join(' + '),
+                    expression_source: src,
                   })
                 } else {
                   patch({
                     action_preset_ids: nextIds,
                     action: picked.map((x) => x.prompt || '').join(' '),
                     action_label: picked.map((x) => x.tag || x.name).join(' + '),
+                    action_source: src,
                   })
                 }
+              }
+
+              const openPickerFor = (tab: 'outfits' | 'backgrounds' | 'makeups' | 'expressions' | 'actions') => {
+                setStyleTab(tab)
+                setStylePickerOpen(true)
+              }
+
+              if (!isSimilar && isFaceOnly) {
+                return (
+                  <div className="space-y-2.5 pt-1">
+                    {aiDecisionCard}
+                    <div className="rounded-xl bg-background border border-border p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-foreground">当前策略：纯净换脸复刻（未换装）</span>
+                        <span className="px-1.5 py-0.5 rounded bg-success/10 text-success text-[11px] font-medium">
+                          仅换脸
+                        </span>
+                      </div>
+                      <p className="text-xs text-muted-foreground leading-relaxed">
+                        100% 保留原视频的服装、背景、光影与逐拍舞蹈动作，仅替换为您的基础人模五官与自然微表情，并清除原片文字水印。
+                      </p>
+                      {d.choreography_note && (
+                        <div className="rounded-lg bg-muted/60 border border-border px-2.5 py-1.5 text-[11px] text-foreground">
+                          <span className="text-muted-foreground">AI 补充方向：</span>
+                          {d.choreography_note}
+                        </div>
+                      )}
+                      <label className="flex items-center gap-2 pt-1 cursor-pointer text-xs text-muted-foreground hover:text-foreground">
+                        <input
+                          type="checkbox"
+                          checked={false}
+                          onChange={() => patch({ face_only: false })}
+                        />
+                        <span>开启防平台查重：同时替换原片服装 / 背景 / 妆容</span>
+                      </label>
+                    </div>
+                  </div>
+                )
               }
 
               const curList =
@@ -744,36 +1000,6 @@ export function NodeInspector({
                       : effectiveTab === 'expressions'
                         ? exprs
                         : acts
-
-              const curOutfitObj = outfits.find((x) => x.id === d.outfit_preset_id)
-              const curBgObj = bgs.find((x) => x.id === d.background_preset_id)
-              const curMakeupObj = makeups.find((x) => x.id === d.makeup_preset_id)
-
-              if (!isSimilar && isFaceOnly) {
-                return (
-                  <div className="space-y-2.5 pt-1">
-                    <div className="rounded-xl bg-background border border-border p-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-foreground">纯净换脸复刻（默认）</span>
-                        <span className="px-1.5 py-0.5 rounded bg-success/10 text-success text-[11px] font-medium">
-                          仅换脸
-                        </span>
-                      </div>
-                      <p className="text-xs text-muted-foreground leading-relaxed">
-                        100% 保留原视频的服装、背景、光影与逐拍舞蹈动作，仅全量替换为您的基础人模五官与自然微表情，并清除原片文字水印。
-                      </p>
-                      <label className="flex items-center gap-2 pt-1 cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-                        <input
-                          type="checkbox"
-                          checked={false}
-                          onChange={() => patch({ face_only: false })}
-                        />
-                        <span>防平台查重：需要同时替换原片服装 / 背景 / 妆容</span>
-                      </label>
-                    </div>
-                  </div>
-                )
-              }
 
               const tabs = isSimilar
                 ? ([
@@ -789,8 +1015,97 @@ export function NodeInspector({
                     ['makeups', '妆容', makeups.length],
                   ] as const)
 
+              const dimCards: Array<{
+                key: 'outfits' | 'backgrounds' | 'makeups' | 'expressions' | 'actions'
+                label: string
+                icon: React.ReactNode
+                info: {
+                  sourceKind: string
+                  title: string
+                  tag: string
+                  prompt: string
+                  refImageUrl: string
+                }
+                onPromptChange: (val: string) => void
+              }> = [
+                {
+                  key: 'outfits',
+                  label: '服装穿搭',
+                  icon: <Shirt className="w-3.5 h-3.5 text-warning shrink-0" />,
+                  info: outfitInfo,
+                  onPromptChange: (val) =>
+                    patch({
+                      outfit: val,
+                      outfit_preset_id: '',
+                      outfit_source: val.trim() ? 'custom' : '',
+                      outfit_label: val.trim() ? '自定义穿搭' : '',
+                    }),
+                },
+                {
+                  key: 'backgrounds',
+                  label: '背景与光线',
+                  icon: <Image className="w-3.5 h-3.5 text-info shrink-0" />,
+                  info: bgInfo,
+                  onPromptChange: (val) =>
+                    patch({
+                      background: val,
+                      background_preset_id: '',
+                      background_source: val.trim() ? 'custom' : '',
+                      background_label: val.trim() ? '自定义背景' : '',
+                    }),
+                },
+                {
+                  key: 'makeups',
+                  label: '妆容气质',
+                  icon: <Brush className="w-3.5 h-3.5 text-danger shrink-0" />,
+                  info: makeupInfo,
+                  onPromptChange: (val) =>
+                    patch({
+                      makeup: val,
+                      makeup_preset_id: '',
+                      makeup_source: val.trim() ? 'custom' : '',
+                      makeup_label: val.trim() ? '自定义妆容' : '',
+                    }),
+                },
+                ...(isSimilar
+                  ? [
+                      {
+                        key: 'expressions' as const,
+                        label: '表情状态',
+                        icon: <Smile className="w-3.5 h-3.5 text-foreground shrink-0" />,
+                        info: exprInfo,
+                        onPromptChange: (val: string) =>
+                          patch({
+                            expression: val,
+                            expression_preset_ids: [],
+                            expression_source: val.trim() ? 'custom' : '',
+                            expression_label: val.trim() ? '自定义表情' : '',
+                          }),
+                      },
+                      {
+                        key: 'actions' as const,
+                        label: '动作编排',
+                        icon: <PersonStanding className="w-3.5 h-3.5 text-info shrink-0" />,
+                        info: actionInfo,
+                        onPromptChange: (val: string) =>
+                          patch({
+                            action: val,
+                            action_preset_ids: [],
+                            action_source: val.trim() ? 'custom' : '',
+                            action_label: val.trim() ? '自定义动作' : '',
+                          }),
+                      },
+                    ]
+                  : []),
+              ]
+
+              const hasCostumeRef = Boolean(d.costume_thumb_url || d.costume_ref_label || d.costume_ref_path)
+              const hasPoseRef = Boolean(isSimilar && (d.pose_thumb_url || d.pose_ref_label || d.pose_ref_path))
+
               return (
                 <div className="space-y-2.5 pt-1">
+                  {aiDecisionCard}
+
                   {!isSimilar && (
                     <div className="rounded-xl bg-background border border-border px-3 py-2 flex items-center justify-between gap-2 text-xs">
                       <span className="text-muted-foreground">已开启防查重换装（动作仍严格跟随原片）</span>
@@ -804,50 +1119,194 @@ export function NodeInspector({
                     </div>
                   )}
 
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-warning">
-                      {isSimilar ? '同类二创五维搭配' : '防查重服化道替换'}
+                  {/* AI 选中的视觉参考图（图库服装图 / 姿势图） */}
+                  {(hasCostumeRef || hasPoseRef) && (
+                    <div className="rounded-xl bg-background border border-warning/30 p-2.5 space-y-2">
+                      <div className="text-[11px] font-semibold text-foreground">AI 选中的图库参考图（直接喂给生图/生视频模型）</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {hasCostumeRef && (
+                          <div className="rounded-lg border border-border bg-card p-1.5 space-y-1">
+                            {d.costume_thumb_url ? (
+                              <button
+                                type="button"
+                                onClick={() => onPreviewImage(d.costume_thumb_url, `服装参考图 · ${d.costume_ref_label || ''}`)}
+                                className="cursor-pointer block w-full aspect-[3/4] rounded overflow-hidden bg-muted"
+                              >
+                                <img
+                                  src={d.costume_thumb_url}
+                                  alt={d.costume_ref_label || '服装参考图'}
+                                  className="w-full h-full object-cover"
+                                />
+                              </button>
+                            ) : (
+                              <div className="w-full aspect-[3/4] rounded bg-muted flex items-center justify-center text-[11px] text-muted-foreground">
+                                无预览图
+                              </div>
+                            )}
+                            <div className="flex items-center justify-between gap-1 text-[11px]">
+                              <span className="truncate font-medium text-foreground" title={d.costume_ref_label || '服装参考图'}>
+                                服装：{d.costume_ref_label || '已绑定'}
+                              </span>
+                              <button
+                                type="button"
+                                title="移除服装参考图"
+                                onClick={() =>
+                                  patch({
+                                    costume_ref_path: '',
+                                    costume_ref_rel: '',
+                                    costume_ref_label: '',
+                                    costume_thumb_url: '',
+                                    outfit_source: outfitInfo.matched ? (isViralPreset(outfitInfo.matched) ? 'viral_extract' : 'preset') : (d.outfit ? 'custom' : ''),
+                                  })
+                                }
+                                className="cursor-pointer text-muted-foreground hover:text-danger shrink-0"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {hasPoseRef && (
+                          <div className="rounded-lg border border-border bg-card p-1.5 space-y-1">
+                            {d.pose_thumb_url ? (
+                              <button
+                                type="button"
+                                onClick={() => onPreviewImage(d.pose_thumb_url, `姿势参考图 · ${d.pose_ref_label || ''}`)}
+                                className="cursor-pointer block w-full aspect-[3/4] rounded overflow-hidden bg-muted"
+                              >
+                                <img
+                                  src={d.pose_thumb_url}
+                                  alt={d.pose_ref_label || '姿势参考图'}
+                                  className="w-full h-full object-cover"
+                                />
+                              </button>
+                            ) : (
+                              <div className="w-full aspect-[3/4] rounded bg-muted flex items-center justify-center text-[11px] text-muted-foreground">
+                                无预览图
+                              </div>
+                            )}
+                            <div className="flex items-center justify-between gap-1 text-[11px]">
+                              <span className="truncate font-medium text-foreground" title={d.pose_ref_label || '姿势参考图'}>
+                                姿势：{d.pose_ref_label || '已绑定'}
+                              </span>
+                              <button
+                                type="button"
+                                title="移除姿势参考图"
+                                onClick={() =>
+                                  patch({
+                                    pose_ref_path: '',
+                                    pose_ref_rel: '',
+                                    pose_ref_label: '',
+                                    pose_thumb_url: '',
+                                  })
+                                }
+                                className="cursor-pointer text-muted-foreground hover:text-danger shrink-0"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 当前生效的防查重配置与实际提示词（始终展开，一眼看全） */}
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-xs font-semibold text-foreground">
+                      当前生效配置与实际提示词
                     </span>
                     <button
                       type="button"
                       onClick={pickRandom}
-                      className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-warning/8 hover:bg-warning/15 text-warning border border-warning/20 text-xs font-medium transition-colors"
+                      className="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-warning/8 hover:bg-warning/15 text-warning border border-warning/20 text-[11px] font-medium transition-colors"
                     >
                       <Shuffle className="w-3 h-3" />
-                      随机搭配
+                      随机换一套
                     </button>
                   </div>
 
-                  <details className="disclosure">
-                    <summary><SlidersHorizontal />当前搭配</summary>
-                  {/* Current Recipe Chips */}
-                  <div className="rounded-xl bg-background border border-border p-2.5 space-y-1 text-xs">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="px-1.5 py-0.5 rounded bg-warning/8 text-warning border border-warning/20">
-                        服装：{curOutfitObj?.tag || d.outfit_label?.slice(0, 10) || '自定义'}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-info/8 text-info border border-info/20">
-                        背景：{curBgObj?.tag || '自定义'}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-danger/8 text-danger border border-danger/20">
-                        妆容：{curMakeupObj?.tag || '自定义'}
-                      </span>
-                    </div>
-                    {isSimilar && (
-                      <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                        <span className="px-1.5 py-0.5 rounded bg-foreground/8 text-foreground border border-foreground/20">
-                          表情：{d.expression_label || '默认跟随人模'}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded bg-info/8 text-info border border-info/20">
-                          动作：{d.action_label || '自动原创'}
-                        </span>
-                      </div>
-                    )}
+                  <div className="space-y-2">
+                    {dimCards.map((dim) => {
+                      const isEditing = editingDim === dim.key
+                      return (
+                        <div
+                          key={dim.key}
+                          className="rounded-xl bg-background border border-border p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {dim.icon}
+                              <span className="text-xs font-semibold text-foreground shrink-0">{dim.label}</span>
+                              {renderSourceBadge(dim.info.sourceKind)}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setEditingDim(isEditing ? null : dim.key)}
+                                className={`cursor-pointer inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] transition-colors ${
+                                  isEditing
+                                    ? 'bg-info/15 border-info/30 text-info'
+                                    : 'bg-card border-border text-muted-foreground hover:text-foreground'
+                                }`}
+                              >
+                                <Pencil className="w-3 h-3" />
+                                {isEditing ? '完成' : '编辑词'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openPickerFor(dim.key)}
+                                className="cursor-pointer inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-warning/25 bg-warning/8 hover:bg-warning/15 text-warning text-[11px] transition-colors"
+                              >
+                                选库替换
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex items-start gap-2">
+                            {dim.info.refImageUrl && (
+                              <button
+                                type="button"
+                                onClick={() => onPreviewImage(dim.info.refImageUrl, `${dim.label}参考图 · ${dim.info.title}`)}
+                                className="cursor-pointer w-10 h-12 rounded-md overflow-hidden border border-border bg-muted shrink-0"
+                              >
+                                <img src={dim.info.refImageUrl} alt={dim.info.title} className="w-full h-full object-cover" />
+                              </button>
+                            )}
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                                {dim.info.tag && (
+                                  <span className="px-1.5 py-0.5 rounded bg-card border border-border text-[10px] text-muted-foreground">
+                                    {dim.info.tag}
+                                  </span>
+                                )}
+                                <span className="font-medium text-foreground break-words">{dim.info.title}</span>
+                              </div>
+                              {isEditing ? (
+                                <textarea
+                                  rows={3}
+                                  value={dim.info.prompt}
+                                  placeholder={`直接输入${dim.label}英文或中文提示词`}
+                                  onChange={(e) => dim.onPromptChange(e.target.value)}
+                                  className="w-full rounded-lg bg-muted border border-info/40 px-2 py-1.5 text-[11px] font-mono text-foreground leading-relaxed"
+                                />
+                              ) : dim.info.prompt ? (
+                                <div className="rounded-lg bg-muted/60 border border-border/60 px-2 py-1.5 text-[11px] font-mono text-foreground/85 leading-relaxed break-words max-h-24 overflow-y-auto">
+                                  {dim.info.prompt}
+                                </div>
+                              ) : (
+                                <div className="text-[11px] text-muted-foreground">
+                                  暂无提示词，可点右上角「编辑词」或「选库替换」
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
                   </div>
 
-                  </details>
-
-                  {/* Dynamic Expression-Action Library Sequence (Anti-Stiffening Timeline) */}
+                  {/* 动态表情动作库连招（去僵时间轴） */}
                   {isSimilar && (
                     <div className="rounded-xl bg-background border border-info/30 p-2.5 space-y-2 text-xs">
                       <div className="flex items-center justify-between gap-2">
@@ -865,21 +1324,6 @@ export function NodeInspector({
                           </button>
                         )}
                       </div>
-                      {motionCombos.length > 0 && (
-                        <div className="flex items-center gap-1 flex-wrap">
-                          {motionCombos.map((cb) => (
-                            <button
-                              key={cb.id}
-                              type="button"
-                              title={cb.description}
-                              onClick={() => patch({ motion_ids: cb.motion_ids })}
-                              className="cursor-pointer px-2 py-0.5 rounded-md border border-border bg-card hover:bg-muted text-[11px] text-foreground"
-                            >
-                              {cb.name}
-                            </button>
-                          ))}
-                        </div>
-                      )}
                       {Array.isArray(d.motion_ids) && d.motion_ids.length > 0 ? (
                         <div className="flex items-center gap-1 flex-wrap">
                           {(d.motion_ids as string[]).map((mid, idx) => {
@@ -904,170 +1348,197 @@ export function NodeInspector({
                         </div>
                       ) : (
                         <div className="text-[11px] text-muted-foreground">
-                          未选连招（可点上方一键套路，或在「自动抽卡 → 表情动作」里上传/截取真人驱动视频）
+                          未选连招（可点下方一键套路，或从抖音爆款库自动提炼驱动动作）
+                        </div>
+                      )}
+                      {motionCombos.length > 0 && (
+                        <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                          {motionCombos.map((cb) => (
+                            <button
+                              key={cb.id}
+                              type="button"
+                              title={cb.description}
+                              onClick={() => patch({ motion_ids: cb.motion_ids })}
+                              className="cursor-pointer px-2 py-0.5 rounded-md border border-border bg-card hover:bg-muted text-[11px] text-foreground"
+                            >
+                              {cb.name}
+                            </button>
+                          ))}
                         </div>
                       )}
                     </div>
                   )}
 
-                  {/* Category Tabs */}
-                  <div className={`grid ${isSimilar ? 'grid-cols-5' : 'grid-cols-3'} gap-1 bg-background p-1 rounded-xl border border-border`}>
-                    {tabs.map(([k, lbl, cnt]) => (
-                      <button
-                        key={k}
-                        type="button"
-                        aria-pressed={effectiveTab === k} title={lbl + ' · ' + cnt} onClick={() => setStyleTab(k)}
-                        className={`cursor-pointer py-1.5 rounded-lg text-xs font-medium transition-colors text-center ${
-                          effectiveTab === k
-                            ? 'bg-warning/8 text-warning border border-warning/20'
-                            : 'text-muted-foreground hover:text-foreground border border-transparent'
-                        }`}
-                      >
-                        {React.createElement({ outfits: Shirt, backgrounds: Image, makeups: Brush, expressions: Smile, actions: PersonStanding }[k], {className: 'size-4 mx-auto mb-1'})}
-                        {lbl}
-                      </button>
-                    ))}
-                  </div>
-
-                  {(effectiveTab === 'expressions' || effectiveTab === 'actions') && (
-                    <div className="text-[11px] text-muted-foreground flex items-center justify-between">
-                      <span>最多选 3 项</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          effectiveTab === 'expressions'
-                            ? patch({ expression_preset_ids: [], expression: '', expression_label: '' })
-                            : patch({ action_preset_ids: [], action: '', action_label: '' })
-                        }
-                        className="cursor-pointer text-muted-foreground hover:text-danger"
-                      >
-                        清空
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Visual Click-to-Select Cards */}
-                  <div className="grid grid-cols-1 gap-1.5 max-h-60 overflow-y-auto pr-0.5">
-                    {curList.map((item) => {
-                      const active =
-                        effectiveTab === 'outfits'
-                          ? d.outfit_preset_id === item.id
-                          : effectiveTab === 'backgrounds'
-                            ? d.background_preset_id === item.id
-                            : effectiveTab === 'makeups'
-                              ? d.makeup_preset_id === item.id
-                              : effectiveTab === 'expressions'
-                                ? exprIds.includes(item.id)
-                                : actIds.includes(item.id)
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            if (effectiveTab === 'outfits') {
-                              patch({ outfit_preset_id: item.id, outfit: item.prompt || '', outfit_label: item.name })
-                            } else if (effectiveTab === 'backgrounds') {
-                              patch({ background_preset_id: item.id, background: item.prompt || '' })
-                            } else if (effectiveTab === 'makeups') {
-                              patch({ makeup_preset_id: item.id, makeup: item.prompt || '' })
-                            } else {
-                              toggleMulti(effectiveTab, item.id)
-                            }
-                          }}
-                          className={`cursor-pointer text-left p-2.5 rounded-xl border transition-all flex items-start justify-between gap-2 ${
-                            active
-                              ? 'bg-warning/8 border-warning/20 shadow-sm'
-                              : 'bg-background border-border hover:border-muted-foreground/50 hover:bg-card'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              {item.tag && (
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0 ${
-                                    active ? 'bg-warning/15 text-warning' : 'bg-card text-info'
-                                  }`}
-                                >
-                                  {item.tag}
-                                </span>
-                              )}
-                              <span className="text-xs font-medium text-foreground leading-snug">{item.name}</span>
-                            </div>
-                          </div>
-                          {active && <CheckCircle2 className="w-4 h-4 text-warning shrink-0 mt-0.5" />}
-                        </button>
-                      )
-                    })}
-                  </div>
-
-                  {/* Optional Chinese extra note */}
+                  {/* AI 创意方向 / 中文补充说明 */}
                   <div>
-                    <label htmlFor="nodeinspector-notes" className="block text-xs text-muted-foreground mb-1">补充说明</label>
-                    <textarea id="nodeinspector-notes"
+                    <label htmlFor="nodeinspector-notes" className="block text-xs text-muted-foreground mb-1">
+                      AI 创意方向 / 补充说明
+                    </label>
+                    <textarea
+                      id="nodeinspector-notes"
                       rows={2}
-                      placeholder="选填，如慢动作定格"
+                      placeholder="选填，如慢动作定格、光影氛围补充"
                       value={d.choreography_note || ''}
                       onChange={(e) => patch({ choreography_note: e.target.value })}
-                      className="w-full rounded-lg bg-background border border-border px-2.5 py-2 text-foreground"
+                      className="w-full rounded-lg bg-background border border-border px-2.5 py-2 text-foreground text-xs"
                     />
                   </div>
 
-                  {/* Collapsible Raw English Prompt Editor (For Power Users) */}
-                  <div className="border-t border-border pt-2">
+                  {/* 按需展开的素材库替换抽屉（默认收起，不再遮挡当前 AI 配置） */}
+                  <div className="rounded-xl border border-border bg-background overflow-hidden">
                     <button
                       type="button"
-                      onClick={() => setShowRawPrompt((v) => !v)}
-                      className="cursor-pointer w-full flex items-center justify-between text-xs text-muted-foreground hover:text-foreground py-1"
+                      onClick={() => setStylePickerOpen((v) => !v)}
+                      className="cursor-pointer w-full px-3 py-2.5 flex items-center justify-between gap-2 text-xs font-medium text-foreground hover:bg-card transition-colors"
                     >
-                      <span>英文提示词</span>
-                      {showRawPrompt ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                      <span className="inline-flex items-center gap-1.5">
+                        <Library className="w-3.5 h-3.5 text-warning" />
+                        从素材库替换（内置库 / 抖音爆款提炼）
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                        {stylePickerOpen ? '收起' : '按需展开'}
+                        {stylePickerOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                      </span>
                     </button>
-                    {showRawPrompt && (
-                      <div className="space-y-2.5 pt-2">
-                        <div>
-                          <label htmlFor="nodeinspector-outfit" className="block text-[11px] text-muted-foreground mb-1">服装英文 (Outfit)</label>
-                          <textarea id="nodeinspector-outfit"
-                            rows={2}
-                            value={d.outfit || ''}
-                            onChange={(e) => patch({ outfit: e.target.value, outfit_preset_id: '' })}
-                            className="w-full rounded-lg bg-muted border border-border px-2 py-1.5 text-xs font-mono text-foreground"
-                          />
+
+                    {stylePickerOpen && (
+                      <div className="p-2.5 pt-1 border-t border-border space-y-2">
+                        <div className={`grid ${isSimilar ? 'grid-cols-5' : 'grid-cols-3'} gap-1 bg-card p-1 rounded-xl border border-border`}>
+                          {tabs.map(([k, lbl, cnt]) => (
+                            <button
+                              key={k}
+                              type="button"
+                              aria-pressed={effectiveTab === k}
+                              title={lbl + ' · ' + cnt}
+                              onClick={() => setStyleTab(k)}
+                              className={`cursor-pointer py-1.5 rounded-lg text-xs font-medium transition-colors text-center ${
+                                effectiveTab === k
+                                  ? 'bg-warning/10 text-warning border border-warning/25'
+                                  : 'text-muted-foreground hover:text-foreground border border-transparent'
+                              }`}
+                            >
+                              {React.createElement(
+                                { outfits: Shirt, backgrounds: Image, makeups: Brush, expressions: Smile, actions: PersonStanding }[k],
+                                { className: 'size-3.5 mx-auto mb-0.5' },
+                              )}
+                              {lbl}
+                            </button>
+                          ))}
                         </div>
-                        <div>
-                          <label htmlFor="nodeinspector-background" className="block text-[11px] text-muted-foreground mb-1">背景英文 (Background)</label>
-                          <textarea id="nodeinspector-background"
-                            rows={2}
-                            value={d.background || ''}
-                            onChange={(e) => patch({ background: e.target.value, background_preset_id: '' })}
-                            className="w-full rounded-lg bg-muted border border-border px-2 py-1.5 text-xs font-mono text-foreground"
-                          />
-                        </div>
-                        <div>
-                          <label htmlFor="nodeinspector-makeup" className="block text-[11px] text-muted-foreground mb-1">妆容英文 (Makeup)</label>
-                          <textarea id="nodeinspector-makeup"
-                            rows={2}
-                            value={d.makeup || ''}
-                            onChange={(e) => patch({ makeup: e.target.value, makeup_preset_id: '' })}
-                            className="w-full rounded-lg bg-muted border border-border px-2 py-1.5 text-xs font-mono text-foreground"
-                          />
-                        </div>
-                        <div>
-                          <label htmlFor="nodeinspector-expression" className="block text-[11px] text-muted-foreground mb-1">表情英文 (Expression)</label>
-                          <textarea id="nodeinspector-expression"
-                            rows={2}
-                            value={d.expression || ''}
-                            onChange={(e) => patch({ expression: e.target.value, expression_preset_ids: [] })}
-                            className="w-full rounded-lg bg-muted border border-border px-2 py-1.5 text-xs font-mono text-foreground"
-                          />
-                        </div>
-                        <div>
-                          <label htmlFor="nodeinspector-action" className="block text-[11px] text-muted-foreground mb-1">动作英文 (Action)</label>
-                          <textarea id="nodeinspector-action"
-                            rows={2}
-                            value={d.action || ''}
-                            onChange={(e) => patch({ action: e.target.value, action_preset_ids: [] })}
-                            className="w-full rounded-lg bg-muted border border-border px-2 py-1.5 text-xs font-mono text-foreground"
-                          />
+
+                        {(effectiveTab === 'expressions' || effectiveTab === 'actions') && (
+                          <div className="text-[11px] text-muted-foreground flex items-center justify-between">
+                            <span>多选组合（最多 3 项，当前已选 {effectiveTab === 'expressions' ? exprIds.length : actIds.length} 项）</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                effectiveTab === 'expressions'
+                                  ? patch({ expression_preset_ids: [], expression: '', expression_label: '', expression_source: '' })
+                                  : patch({ action_preset_ids: [], action: '', action_label: '', action_source: '' })
+                              }
+                              className="cursor-pointer text-muted-foreground hover:text-danger"
+                            >
+                              清空
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 gap-1.5 max-h-64 overflow-y-auto pr-0.5">
+                          {curList.map((item) => {
+                            const active =
+                              effectiveTab === 'outfits'
+                                ? outfitInfo.matchedId === item.id
+                                : effectiveTab === 'backgrounds'
+                                  ? bgInfo.matchedId === item.id
+                                  : effectiveTab === 'makeups'
+                                    ? makeupInfo.matchedId === item.id
+                                    : effectiveTab === 'expressions'
+                                      ? exprIds.includes(item.id)
+                                      : actIds.includes(item.id)
+                            const viral = isViralPreset(item)
+                            return (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() => {
+                                  const src = viral ? 'viral_extract' : 'preset'
+                                  if (effectiveTab === 'outfits') {
+                                    patch({
+                                      outfit_preset_id: item.id,
+                                      outfit: item.prompt || '',
+                                      outfit_label: item.name,
+                                      outfit_source: src,
+                                      costume_ref_path: '',
+                                      costume_ref_rel: '',
+                                      costume_ref_label: '',
+                                      costume_thumb_url: '',
+                                    })
+                                  } else if (effectiveTab === 'backgrounds') {
+                                    patch({
+                                      background_preset_id: item.id,
+                                      background: item.prompt || '',
+                                      background_label: item.name,
+                                      background_source: src,
+                                    })
+                                  } else if (effectiveTab === 'makeups') {
+                                    patch({
+                                      makeup_preset_id: item.id,
+                                      makeup: item.prompt || '',
+                                      makeup_label: item.name,
+                                      makeup_source: src,
+                                    })
+                                  } else {
+                                    toggleMulti(effectiveTab, item.id)
+                                  }
+                                }}
+                                className={`cursor-pointer text-left p-2 rounded-xl border transition-all flex items-start justify-between gap-2 ${
+                                  active
+                                    ? 'bg-warning/10 border-warning/30 shadow-sm'
+                                    : 'bg-card border-border hover:border-muted-foreground/50'
+                                }`}
+                              >
+                                <div className="flex items-start gap-2 min-w-0 flex-1">
+                                  {item.ref_image_url && (
+                                    <img
+                                      src={item.ref_image_url}
+                                      alt={item.name}
+                                      className="w-9 h-11 rounded object-cover border border-border shrink-0"
+                                    />
+                                  )}
+                                  <div className="min-w-0 flex-1 space-y-0.5">
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      {viral && (
+                                        <span className="px-1.5 py-0.5 rounded bg-success/15 text-success text-[10px] font-medium shrink-0">
+                                          爆款提炼
+                                        </span>
+                                      )}
+                                      {item.verification?.status === 'passed' && (
+                                        <span className="px-1 py-0.5 rounded bg-success/10 text-success text-[10px] shrink-0">
+                                          已验证
+                                        </span>
+                                      )}
+                                      {item.tag && (
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
+                                            active ? 'bg-warning/20 text-warning' : 'bg-background text-info'
+                                          }`}
+                                        >
+                                          {item.tag}
+                                        </span>
+                                      )}
+                                      <span className="text-xs font-medium text-foreground leading-snug">{item.name}</span>
+                                    </div>
+                                    {item.prompt && (
+                                      <p className="text-[10px] font-mono text-muted-foreground line-clamp-2 break-words">
+                                        {item.prompt}
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+                                {active && <CheckCircle2 className="w-4 h-4 text-warning shrink-0 mt-0.5" />}
+                              </button>
+                            )
+                          })}
                         </div>
                       </div>
                     )}

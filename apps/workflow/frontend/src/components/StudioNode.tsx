@@ -130,9 +130,10 @@ export function StudioNode({ id, type, data, selected }: NodeProps) {
   const status = state?.status || 'idle'
 
   const cand = ntype === 'viral_source' ? ctx.candidates.find((c) => c.id === d.candidate_id) : undefined
+  const defaultCharId = ctx.characters[0]?.id || 'default_base_face'
   const char =
     ntype === 'character_model'
-      ? ctx.characters.find((c) => c.id === (d.character_id || 'default_base_face')) || ctx.characters[0]
+      ? ctx.characters.find((c) => c.id === (d.character_id || defaultCharId)) || ctx.characters[0]
       : undefined
 
   const qaScores = state?.output?.qa?.gate_details as Record<string, { passed: boolean }> | undefined
@@ -166,18 +167,51 @@ export function StudioNode({ id, type, data, selected }: NodeProps) {
             {!tiles.length && <p className="truncate">{char?.name || '默认人模'}</p>}
           </div>
         )}
-        {ntype === 'style_transform' && (
-          <div className="node-facts">
-            <span title={d.generation_mode !== 'similar_type' && d.face_only !== false ? '纯净换脸（保留原片服化道）' : (d.outfit_label || d.outfit || '服装')}>
-              <Shirt />
-              {d.generation_mode !== 'similar_type' && d.face_only !== false
-                ? '仅换脸'
-                : (d.outfit_label?.split(/[（(]/)[0].slice(0, 6) || '自定义')}
-            </span>
-            <span><Clock3 />{d.duration || 10}s</span>
-            <span><Ratio />{d.aspect_ratio || '9:16'}</span>
-          </div>
-        )}
+        {ntype === 'style_transform' && (() => {
+          const isSimilar = d.generation_mode === 'similar_type'
+          const isFaceOnly = !isSimilar && d.face_only !== false
+          const outfitShort = d.costume_ref_label
+            ? String(d.costume_ref_label).slice(0, 8)
+            : (String(d.outfit_label || '').split(/[（(]/)[0].slice(0, 8) || (d.outfit ? '自定义服' : '未选服装'))
+          const bgShort = String(d.background_label || '').split(/[（(]/)[0].slice(0, 8)
+          const mkShort = String(d.makeup_label || '').split(/[（(]/)[0].slice(0, 8)
+          const hasRefThumbs = !isFaceOnly && (d.costume_thumb_url || (isSimilar && d.pose_thumb_url))
+          const motionCount = Array.isArray(d.motion_ids) ? d.motion_ids.length : 0
+          return (
+            <div className="space-y-1.5">
+              <div className="node-facts">
+                {d.ai_built && (
+                  <span className="text-warning font-medium" title={d.ai_rationale_zh || '由 AI 编排生成'}>
+                    <Sparkles />AI审美
+                  </span>
+                )}
+                <span title={isFaceOnly ? '纯净换脸（保留原片服化道）' : (d.costume_ref_label || d.outfit_label || d.outfit || '服装')}>
+                  <Shirt />
+                  {isFaceOnly ? '仅换脸' : outfitShort}
+                </span>
+                <span><Clock3 />{d.duration || 10}s</span>
+                <span><Ratio />{d.aspect_ratio || '9:16'}</span>
+              </div>
+              {hasRefThumbs && (
+                <div className="character-strip">
+                  {d.costume_thumb_url && (
+                    <img src={d.costume_thumb_url} alt={d.costume_ref_label || '服装参考图'} title={`服装参考图：${d.costume_ref_label || ''}`} />
+                  )}
+                  {isSimilar && d.pose_thumb_url && (
+                    <img src={d.pose_thumb_url} alt={d.pose_ref_label || '姿势参考图'} title={`姿势参考图：${d.pose_ref_label || ''}`} />
+                  )}
+                </div>
+              )}
+              {!isFaceOnly && (bgShort || mkShort || motionCount > 0) && (
+                <div className="flex items-center gap-1 flex-wrap text-[11px] text-muted-foreground">
+                  {bgShort && <span className="px-1.5 py-0.5 rounded bg-muted/80 truncate max-w-[96px]" title={`背景：${d.background_label}`}>景:{bgShort}</span>}
+                  {mkShort && <span className="px-1.5 py-0.5 rounded bg-muted/80 truncate max-w-[96px]" title={`妆容：${d.makeup_label}`}>妆:{mkShort}</span>}
+                  {isSimilar && motionCount > 0 && <span className="px-1.5 py-0.5 rounded bg-info/10 text-info">连招×{motionCount}</span>}
+                </div>
+              )}
+            </div>
+          )
+        })()}
         {ntype === 'cli_prompt' && (
           <div className="node-facts">
             <span>{engine}</span>

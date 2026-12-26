@@ -45,7 +45,8 @@ export default function App() {
     try { return localStorage.getItem('museflow-theme') === 'dark' }
     catch { return false }
   })
-  const [tab, setTab] = useState<NavTab>('auto')
+  const [remixId, setRemixId] = useState('')
+  const [tab, setTab] = useState<NavTab>(() => location.hash === '#daily' ? 'viral' : 'auto')
   const [workflows, setWorkflows] = useState<WorkflowPreset[]>([])
   const [gachaBatches, setGachaBatches] = useState<GachaBatch[]>([])
   const [activeWorkflowId, setActiveWorkflowId] = useState<string>('')
@@ -126,14 +127,6 @@ export default function App() {
       const def = wfRes.workflows.find((w) => w.id === 'preset_exact_replica') || wfRes.workflows[0]
       setActiveWorkflowId(def.id)
       const clonedNodes = structuredClone(def.nodes || [])
-      const firstReady = (candRes.candidates || []).find((c) => c.status === 'ready')
-      if (firstReady) {
-        for (const n of clonedNodes) {
-          if (n.type === 'viral_source' && !n.data?.candidate_id) {
-            n.data = { ...n.data, candidate_id: firstReady.id }
-          }
-        }
-      }
       setNodes(clonedNodes)
       setEdges(structuredClone(def.edges || []))
     }
@@ -208,12 +201,15 @@ export default function App() {
   // Light background poll for downloading candidates
   useEffect(() => {
     const timer = window.setInterval(async () => {
-      const hasDownloading = candidates.some((c) => c.status === 'queued' || c.status === 'downloading')
+      const hasDownloading = candidates.some((c) => c.status === 'queued' || c.status === 'downloading' || c.asset_extract_status === 'extracting' || c.analysis_status === 'running')
       const hasLegacyActive = legacyJobs.some((j) => ['queued', 'running', 'qa_running'].includes(j.status))
       if (hasDownloading || hasLegacyActive) {
         try {
           const [cRes, jRes, oRes] = await Promise.all([api.listCandidates(), api.listJobs(), api.listOutputs()])
           setCandidates(cRes.candidates || [])
+          if (hasDownloading && cRes.candidates.some(c => c.asset_extract_status === 'done')) {
+            setStylePresets(await api.getStylePresets())
+          }
           setLegacyJobs(jRes.jobs || [])
           setOutputs(oRes.outputs || [])
         } catch {
@@ -323,7 +319,8 @@ export default function App() {
 
   const handleLoadCandidateToCanvas = (cand: Candidate, mode: 'exact_replica' | 'similar_type') => {
     const targetTplId = mode === 'similar_type' ? 'preset_similar_type' : 'preset_exact_replica'
-    const tpl = workflows.find((w) => w.id === targetTplId) || workflows[0]
+    const tpl = workflows.find((w) => w.id === targetTplId)
+    if (!tpl) return showToast('找不到对应的工作流模板', true)
     if (tpl) {
       const nextNodes = structuredClone(tpl.nodes || []).map((n) => {
         if (n.type === 'viral_source') {
@@ -428,19 +425,19 @@ export default function App() {
       })
       setGachaBatches((prev) => [res.batch, ...prev.filter((b) => b.id !== res.batch.id)])
       setTab('auto')
-      showToast(`已基于工作流「${wfName}」一键启动 ${res.batch.count} 张抽卡`)
+      showToast(`已基于工作流「${wfName}」启动 ${res.batch.count} 条视频`)
     } catch (err: any) {
-      showToast(err.message || '基于当前工作流一键抽卡失败', true)
+      showToast(err.message || '生成失败', true)
     }
   }
 
   const navItems: { id: NavTab; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[] = [
-    { id: 'auto', label: '一键自动抽卡', shortLabel: '自动抽卡', icon: Wand2, badge: gachaBatches.length },
-    { id: 'canvas', label: '高级节点画布', shortLabel: '工作流', icon: Workflow },
-    { id: 'viral', label: '爆款资料库', shortLabel: '素材', icon: Film, badge: candidates.length },
-    { id: 'finished', label: '成品视频库', shortLabel: '成品', icon: Sparkles, badge: outputs.length },
-    { id: 'presets', label: '预设与人模', shortLabel: '预设', icon: Layers, badge: workflows.length },
+    { id: 'viral', label: '抖音选片与拆解', shortLabel: '选片', icon: Film, badge: candidates.length },
+    { id: 'auto', label: '视频创作', shortLabel: '创作', icon: Wand2, badge: gachaBatches.length },
+    { id: 'presets', label: '人物与素材', shortLabel: '素材', icon: Layers, badge: workflows.length },
+    { id: 'canvas', label: '工作流画布', shortLabel: '画布', icon: Workflow },
     { id: 'runs', label: '运行与验收', shortLabel: '验收', icon: Activity, badge: runs.length + legacyJobs.length },
+    { id: 'finished', label: '成片库', shortLabel: '成片', icon: Sparkles, badge: outputs.length },
   ]
 
   return (
@@ -455,7 +452,7 @@ export default function App() {
         </div>
         <nav aria-label="工作台">
           {navItems.map(({id, label, shortLabel, icon: Icon, badge}) => (
-            <button key={id} type="button" title={badge ? label + ` (${badge})` : label} onClick={() => setTab(id)}
+            <button key={id} type="button" title={badge ? label + ` (${badge})` : label} onClick={() => { if (id !== tab) setRemixId(''); setTab(id) }}
               aria-current={tab === id ? 'page' : undefined}>
               <Icon className="size-4" />
               <span>{shortLabel}</span>
@@ -485,6 +482,8 @@ export default function App() {
       <main className="flex-1 min-h-0 overflow-hidden">
         {tab === 'auto' && (
           <AutoStudioView
+            initialCandidateId={remixId}
+            onBrowse={() => setTab('viral')}
             candidates={candidates}
             characters={characters}
             clis={clis}
@@ -555,8 +554,13 @@ export default function App() {
           <ViralLibraryView
             candidates={candidates}
             onRefresh={async () => {
-              const r = await api.listCandidates()
+              const [r, styles] = await Promise.all([api.listCandidates(), api.getStylePresets()])
+              setStylePresets(styles)
               setCandidates(r.candidates || [])
+            }}
+            onRemix={(id) => {
+              setRemixId(id)
+              setTab('auto')
             }}
             onLoadToCanvas={handleLoadCandidateToCanvas}
             onPreviewImage={(url, title) => setLightbox({ url, title })}
@@ -596,9 +600,9 @@ export default function App() {
                 const res = await api.runWorkflowGacha(wf.id, { count: 2 })
                 setGachaBatches((prev) => [res.batch, ...prev.filter((b) => b.id !== res.batch.id)])
                 setTab('auto')
-                showToast(`已基于工作流「${wf.name}」一键启动 ${res.batch.count} 张抽卡`)
+                showToast(`已基于工作流「${wf.name}」启动 ${res.batch.count} 条视频`)
               } catch (err: any) {
-                showToast(err.message || '一键抽卡失败（可先载入画布检查参考视频与节点配置）', true)
+                showToast(err.message || '请检查参考视频与节点配置', true)
               }
             }}
             onRefreshAll={refreshCore}

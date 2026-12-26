@@ -30,7 +30,7 @@ export function RunsAndQaView({ runs, legacyJobs, onRefresh, onPreviewImage, onT
       onToast('已启动本地模型强制 QA-1..QA-6 逐帧审查，请稍候...')
       const res = await api.runJobQa(jobId)
       if (res.auto_packaged) {
-        onToast('本地模型 6 关全 PASS！已自动无损封装 iPhone 18 Pro 元数据入库')
+        onToast('验收通过，已入库')
       } else {
         onToast('本地模型验收未通过，已自动拦截并沉淀避坑记录', true)
       }
@@ -84,7 +84,7 @@ export function RunsAndQaView({ runs, legacyJobs, onRefresh, onPreviewImage, onT
           </h2>
           {runs.length === 0 ? (
             <div className="rounded-xl bg-card border border-border p-6 text-center text-xs text-muted-foreground">
-              尚未运行节点工作流，可在『工作流画布』点击运行后查看全链路节点产出与模型验收报告
+              暂无运行记录
             </div>
           ) : (
             runs.map((run) => {
@@ -185,7 +185,7 @@ export function RunsAndQaView({ runs, legacyJobs, onRefresh, onPreviewImage, onT
         {legacyJobs.length > 0 && (
           <section className="space-y-3">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              历史与一键拉取任务 ({legacyJobs.length})
+              历史任务 ({legacyJobs.length})
             </h2>
             {legacyJobs.map((j) => {
               const qa = j.gemini_qa

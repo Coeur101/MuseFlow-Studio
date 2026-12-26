@@ -1,6 +1,19 @@
 @import "tailwindcss";
 @import "@xyflow/react/dist/style.css";
 
+.daily-review button:not(:disabled) { cursor: pointer; }
+.daily-layout { grid-template-columns: minmax(240px, 1fr) minmax(265px, 1.1fr) minmax(330px, 1.5fr); max-width: 1570px; margin: auto; }
+.daily-player { width: min(100%, 39vh); aspect-ratio: 9 / 16; }
+@media (max-width: 960px) {
+  .daily-layout { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  .daily-layout > :first-child { grid-column: 1/-1; }
+  .daily-list { max-height: 150px; overflow-y: auto; }
+}
+@media (max-width: 640px) {
+  .daily-layout { grid-template-columns: minmax(0, 1fr); }
+  .daily-player { width: min(100%, 30vh); }
+}
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -407,4 +420,33 @@ summary:hover { color: var(--foreground); background: var(--muted); }
 @keyframes breathe { 50% { outline-offset: 5px; outline-color: transparent; } }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+/* 选片和创作共用的预览与分镜列表 */
+.reference-stage { width: min(100%, 880px); margin: 0 auto; font-size: 14px; line-height: 1.6; }
+.reference-stage > :first-child { margin-bottom: 22px; }
+.reference-detail { display: grid; grid-template-columns: minmax(160px, 38%) 1fr; gap: 24px; margin-bottom: 24px; }
+.reference-detail video { width: 100%; max-height: 54vh; background: #111; border-radius: 8px; }
+.shot-line { display: grid; grid-template-columns: minmax(92px, 19%) 1fr; gap: 12px; border-top: 1px solid var(--border); padding: 13px 0; }
+.shot-line time { font-variant-numeric: tabular-nums; color: var(--info); }
+.shot-line p { color: var(--muted-foreground); }
+.create-view :is(button,select,input,textarea) { font-size: 13px; }
+.create-view :is(button,select):not(.tool), .library-view button { min-height: 30px; }
+:is(.create-view,.library-view) .rounded-2xl { border-radius: 10px; }
+:is(.create-view,.library-view) .rounded-xl { border-radius: 8px; }
+:is(.create-view,.library-view) :is(button,select):focus-visible { outline: 2px solid var(--info); outline-offset: 1px; }
+@media (max-width: 1023px), (max-height: 640px) {
+  .create-view { overflow: auto; display: block; }
+  .create-view > aside, .create-view > section { width: 100%; height: auto; min-height: 50vh; overflow: visible; }
+  .create-view > aside > .overflow-y-auto { max-height: 62vh; flex: auto; }
+  .create-view > section > .overflow-y-auto { flex: auto; }
+}
+@media (max-width: 520px) {
+  .reference-detail { grid-template-columns: 1fr; }
+  .studio-header .brand { display: none; }
+  .studio-header nav { min-width: 0; }
+  .create-view > aside > div { padding-inline: 10px; }
+  .create-view > aside .grid-cols-4 button { padding-inline: 3px; }
+  .create-view > aside .grid-cols-4 button svg { display: none; }
+  .toast { inset-inline: 10px; }
 }

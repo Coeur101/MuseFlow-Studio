@@ -129,6 +129,73 @@ export interface ViralBreakdown {
   timeline_url?: string
 }
 
+export interface PresetVerificationSummary {
+  status: 'unverified' | 'running' | 'passed' | 'failed'
+  passed?: boolean
+  verification_id?: string
+  video_model?: string
+  summary_zh?: string
+  scores?: Record<string, string>
+  failed_gates?: string[]
+  video_url?: string
+  qa_sheet_url?: string
+  verified_at?: string
+  updated_at?: string
+}
+
+export interface PresetVerificationRun {
+  id: string
+  status: 'running' | 'passed' | 'failed' | 'dry_run_ok'
+  stage: string
+  candidate_id?: string
+  candidate_title?: string
+  items: { kind: string; id: string; name?: string; tag?: string }[]
+  character_id: string
+  character_name: string
+  video_model: string
+  video_resolution: string
+  duration: number
+  aspect_ratio: string
+  prompt: string
+  video_url?: string
+  qa_sheet_url?: string
+  qa?: Record<string, any> | null
+  passed?: boolean | null
+  error?: string
+  logs: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface ExtractedViralAssetItem {
+  id: string
+  kind: 'outfits' | 'makeups' | 'expressions' | 'actions'
+  tag: string
+  name: string
+  summary_zh?: string
+  beat_arc_zh?: string
+  prompt: string
+  ref_image_url?: string
+  best_frame_sec?: number
+  verification?: PresetVerificationSummary
+}
+
+export interface ExtractedViralAssets {
+  extracted_at: string
+  candidate_id: string
+  overall_vibe_zh?: string
+  items: Partial<Record<'outfits' | 'makeups' | 'expressions' | 'actions', ExtractedViralAssetItem>>
+  motion_clip?: {
+    id: string
+    name: string
+    duration_sec: number
+    beat_arc_zh: string
+    video_url?: string
+    thumb_url?: string
+  } | null
+  last_verification?: PresetVerificationSummary | null
+}
+
 export interface Candidate {
   id: string
   source: string
@@ -147,6 +214,11 @@ export interface Candidate {
   video_url: string
   sheet_url: string
   breakdown?: ViralBreakdown | null
+  extracted_assets?: ExtractedViralAssets | null
+  analysis_status?: 'running' | 'done' | 'failed'
+  analysis_error?: string
+  asset_extract_status?: '' | 'extracting' | 'done' | 'failed'
+  asset_extract_error?: string
   error: string
   created_at: string
 }
@@ -230,6 +302,15 @@ export interface StylePresetItem {
   tag?: string
   name: string
   prompt?: string
+  summary_zh?: string
+  beat_arc_zh?: string
+  motion_clip_id?: string
+  source_candidate_id?: string
+  source_title?: string
+  source_url?: string
+  source_type?: string
+  ref_image_url?: string
+  verification?: PresetVerificationSummary
   builtin?: boolean
   ios_version?: string
   aperture?: string
@@ -285,6 +366,9 @@ export interface SettingsConfig {
   masked_key: string
   gemini_cli_bin: string
   gemini_model: string
+  auto_extract_viral_assets?: boolean
+  auto_verify_viral_assets?: boolean
+  verify_video_model?: string
   default_sync_prompt: string
 }
 

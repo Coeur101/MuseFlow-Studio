@@ -1,27 +1,41 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   BookOpen,
+  CheckCircle2,
   Copy,
+  Film,
   Grid2x2,
   Layers,
   Loader2,
   Lock,
   Palette,
+  Play,
   Plug,
   Plus,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   UserCheck,
   Wand2,
   Workflow,
+  X,
+  XCircle,
 } from 'lucide-react'
 import { NodeIcon } from './StudioNode'
 import type { StudioNodeType } from '../types'
 import { api } from '../api'
-import type { CharacterModel, PitfallEntry, StylePresetsBundle, VideoPluginInfo, WorkflowPreset } from '../types'
+import type {
+  CharacterModel,
+  PitfallEntry,
+  PresetVerificationSummary,
+  StylePresetItem,
+  StylePresetsBundle,
+  VideoPluginInfo,
+  WorkflowPreset,
+} from '../types'
 
 interface Props {
   workflows: WorkflowPreset[]
@@ -72,6 +86,46 @@ export function PresetsAndAssetsView({
   const [presetName, setPresetName] = useState('')
   const [presetPrompt, setPresetPrompt] = useState('')
   const [styleFilter, setStyleFilter] = useState<'all' | 'outfits' | 'backgrounds' | 'makeups' | 'expressions' | 'actions'>('all')
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'douyin_viral' | 'verified'>('all')
+  const [verifyModel, setVerifyModel] = useState<'muse-video-2.0' | 'gemini-omni-1.2-flash'>('muse-video-2.0')
+  const [verifyingKey, setVerifyingKey] = useState<string>('')
+  const [verifyPreview, setVerifyPreview] = useState<{ item: StylePresetItem; kindLabel: string; ver: PresetVerificationSummary } | null>(null)
+
+  // Poll presets automatically if any item has a running verification
+  useEffect(() => {
+    const allItems = [
+      ...(stylePresets.outfits || []),
+      ...(stylePresets.makeups || []),
+      ...(stylePresets.expressions || []),
+      ...(stylePresets.actions || []),
+    ]
+    const hasRunning = allItems.some((x) => x.verification?.status === 'running')
+    if (!hasRunning) return
+    const timer = window.setInterval(() => {
+      onRefreshAll().catch(() => {})
+    }, 4500)
+    return () => window.clearInterval(timer)
+  }, [stylePresets, onRefreshAll])
+
+  const handleVerifyStyleItem = async (kind: 'outfits' | 'makeups' | 'expressions' | 'actions', item: StylePresetItem) => {
+    const key = `${kind}:${item.id}`
+    setVerifyingKey(key)
+    try {
+      await api.verifyPresets({
+        items: [{ kind, id: item.id }],
+        candidate_id: item.source_candidate_id || '',
+        video_model: verifyModel,
+        video_resolution: '720p',
+        duration: 5,
+      })
+      onToast(`已提交参考验证（${verifyModel === 'gemini-omni-1.2-flash' ? 'Google Flow' : 'Muse 2.0'}）：${item.name}`)
+      await onRefreshAll()
+    } catch (err: any) {
+      onToast(err.message || '提交参考验证失败', true)
+    } finally {
+      setVerifyingKey('')
+    }
+  }
 
   // Add pitfall form
   const [pfCat, setPfCat] = useState('qa_face')
@@ -258,11 +312,11 @@ export function PresetsAndAssetsView({
                     <button
                       type="button"
                       onClick={() => onGachaWorkflow(wf)}
-                      title="基于此工作流一键跑通抽卡（默认 2 抽）"
+                      title="生成并验收两条视频"
                       className="cursor-pointer inline-flex items-center justify-center gap-1.5 flex-1 py-1.5 rounded-lg bg-primary hover:bg-primary/85 text-primary-foreground text-xs font-medium"
                     >
                       <Wand2 className="w-3.5 h-3.5" />
-                      一键抽卡
+                      生成两条
                     </button>
                   )}
                   <button
@@ -481,7 +535,7 @@ export function PresetsAndAssetsView({
                           className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-card hover:bg-accent border border-foreground/20 disabled:opacity-50 text-foreground text-xs font-medium"
                         >
                           {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
-                          AI 提炼骨相指纹
+                          提取人物特征
                         </button>
                       </div>
                     </div>
@@ -496,7 +550,7 @@ export function PresetsAndAssetsView({
           const categories = [
             { key: 'outfits' as const, title: '服装穿搭库', badge: 'bg-warning/8 text-warning border-warning/20', hint: '单选 · 彻底替换原片服装防相似' },
             { key: 'backgrounds' as const, title: '背景光线库', badge: 'bg-info/8 text-info border-info/20', hint: '单选 · 彻底替换原片场景防判重' },
-            { key: 'makeups' as const, title: '妆容氛围库', badge: 'bg-danger/8 text-danger border-danger/20', hint: '单选 · 锁定人模五官前提下微调妆感' },
+            { key: 'makeups' as const, title: '妆容', badge: 'bg-danger/8 text-danger border-danger/20', hint: '单选 · 锁定人模五官前提下微调妆感' },
             { key: 'expressions' as const, title: '表情管理库', badge: 'bg-foreground/8 text-foreground border-foreground/20', hint: '画布支持多选叠加（最多 3 个表情组合）' },
             { key: 'actions' as const, title: '动作编舞库', badge: 'bg-success/8 text-success border-success/20', hint: '画布支持多选叠加（最多 3 个动作组合）' },
           ]
@@ -520,7 +574,7 @@ export function PresetsAndAssetsView({
                   >
                     <option value="outfits">服装穿搭库</option>
                     <option value="backgrounds">背景光线库</option>
-                    <option value="makeups">妆容氛围库</option>
+                    <option value="makeups">妆容</option>
                     <option value="expressions">表情管理库</option>
                     <option value="actions">动作编舞库</option>
                   </select>
@@ -556,37 +610,76 @@ export function PresetsAndAssetsView({
                 </button>
               </div>
 
-              {/* Category filter pills */}
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => setStyleFilter('all')}
-                  className={`cursor-pointer px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                    styleFilter === 'all'
-                      ? 'bg-foreground/8 text-foreground border-foreground/20'
-                      : 'bg-card text-muted-foreground border-border hover:text-foreground'
-                  }`}
-                >
-                  全部维度 ({totalCount})
-                </button>
-                {categories.map((cat) => (
+              {/* Category filter pills + Source/Verify filter + Model selector */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <button
-                    key={cat.key}
                     type="button"
-                    onClick={() => setStyleFilter(cat.key)}
+                    onClick={() => setStyleFilter('all')}
                     className={`cursor-pointer px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                      styleFilter === cat.key
-                        ? 'bg-warning/8 text-warning border-warning/20'
+                      styleFilter === 'all'
+                        ? 'bg-foreground/8 text-foreground border-foreground/20'
                         : 'bg-card text-muted-foreground border-border hover:text-foreground'
                     }`}
                   >
-                    {cat.title} ({(stylePresets[cat.key] || []).length})
+                    全部维度 ({totalCount})
                   </button>
-                ))}
+                  {categories.map((cat) => (
+                    <button
+                      key={cat.key}
+                      type="button"
+                      onClick={() => setStyleFilter(cat.key)}
+                      className={`cursor-pointer px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                        styleFilter === cat.key
+                          ? 'bg-warning/8 text-warning border-warning/20'
+                          : 'bg-card text-muted-foreground border-border hover:text-foreground'
+                      }`}
+                    >
+                      {cat.title} ({(stylePresets[cat.key] || []).length})
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2 flex-wrap text-xs">
+                  <div className="flex items-center gap-1 bg-card p-1 rounded-lg border border-border">
+                    {(
+                      [
+                        ['all', '全部来源'],
+                        ['douyin_viral', '抖音爆款提炼'],
+                        ['verified', '已参考验证'],
+                      ] as const
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setSourceFilter(k)}
+                        className={`cursor-pointer px-2 py-1 rounded text-[11px] transition-colors ${
+                          sourceFilter === k ? 'bg-info/10 text-info font-medium' : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                  <select
+                    aria-label="参考验证引擎"
+                    value={verifyModel}
+                    onChange={(e) => setVerifyModel(e.target.value as any)}
+                    className="rounded-lg bg-card border border-border px-2.5 py-1.5 text-xs text-foreground"
+                  >
+                    <option value="muse-video-2.0">验证引擎：Muse Video 2.0</option>
+                    <option value="gemini-omni-1.2-flash">验证引擎：Google Flow</option>
+                  </select>
+                </div>
               </div>
 
               {visibleCategories.map((cat) => {
-                const list = stylePresets[cat.key] || []
+                const rawList = stylePresets[cat.key] || []
+                const list = rawList.filter((item) => {
+                  if (sourceFilter === 'douyin_viral') return item.source_type === 'douyin_viral'
+                  if (sourceFilter === 'verified') return item.verification?.status === 'passed'
+                  return true
+                })
+                const canVerify = cat.key !== 'backgrounds'
                 return (
                   <div key={cat.key} className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -596,52 +689,192 @@ export function PresetsAndAssetsView({
                       </div>
                       <span className="text-xs text-muted-foreground">{cat.hint}</span>
                     </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-                      {list.map((item) => (
-                        <div
-                          key={item.id}
-                          className="rounded-xl bg-card border border-border hover:border-muted-foreground/50 p-3 space-y-1.5 transition-colors"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              {item.tag && (
-                                <span className={`px-1.5 py-0.5 rounded text-[11px] border shrink-0 ${cat.badge}`}>
-                                  {item.tag}
-                                </span>
+                    {list.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-border bg-card/60 p-4 text-xs text-muted-foreground text-center">
+                        当前筛选条件下暂无素材（可在「爆款资料库」导入抖音视频后自动提炼入库）
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                        {list.map((item) => {
+                          const ver = item.verification
+                          const isRunning = ver?.status === 'running' || verifyingKey === `${cat.key}:${item.id}`
+                          return (
+                            <div
+                              key={item.id}
+                              className="rounded-xl bg-card border border-border hover:border-muted-foreground/50 p-3 flex gap-3 transition-colors"
+                            >
+                              {item.ref_image_url && (
+                                <img
+                                  src={item.ref_image_url}
+                                  alt={item.name}
+                                  className="w-16 h-24 rounded-lg object-cover bg-black border border-border shrink-0"
+                                />
                               )}
-                              <span className="text-xs font-medium text-foreground truncate">{item.name}</span>
+                              <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                      {item.tag && (
+                                        <span className={`px-1.5 py-0.5 rounded text-[11px] border shrink-0 ${cat.badge}`}>
+                                          {item.tag}
+                                        </span>
+                                      )}
+                                      {item.source_type === 'douyin_viral' && (
+                                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-info/10 text-info border border-info/25 shrink-0">
+                                          爆款提炼
+                                        </span>
+                                      )}
+                                      <span className="text-xs font-medium text-foreground truncate">{item.name}</span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className={`text-[11px] px-1.5 py-0.5 rounded ${
+                                          item.builtin ? 'bg-muted text-muted-foreground' : 'bg-foreground/8 text-foreground'
+                                        }`}
+                                      >
+                                        {item.builtin ? '内置' : '自定义'}
+                                      </span>
+                                      {!item.builtin && (
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            await api.deleteCustomPreset(cat.key, item.id)
+                                            onToast(`已删除预设：${item.name}`)
+                                            await onRefreshAll()
+                                          }}
+                                          title="删除该自定义卡片"
+                                          className="cursor-pointer text-muted-foreground hover:text-danger"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {item.summary_zh && (
+                                    <p className="text-xs text-foreground leading-relaxed line-clamp-2">{item.summary_zh}</p>
+                                  )}
+                                  <p className="text-xs text-muted-foreground leading-relaxed line-clamp-2">{item.prompt}</p>
+                                </div>
+
+                                {canVerify && (
+                                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-border/70 flex-wrap">
+                                    <div className="flex items-center gap-1.5">
+                                      {isRunning ? (
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-info/10 text-info border border-info/25">
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                          验证中...
+                                        </span>
+                                      ) : ver?.status === 'passed' ? (
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-success/10 text-success border border-success/25">
+                                          <CheckCircle2 className="w-3 h-3" />
+                                          已验证通过
+                                        </span>
+                                      ) : ver?.status === 'failed' ? (
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-danger/10 text-danger border border-danger/25">
+                                          <XCircle className="w-3 h-3" />
+                                          验证未通过
+                                        </span>
+                                      ) : (
+                                        <span className="text-[11px] text-muted-foreground">未验证</span>
+                                      )}
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                      {ver?.video_url && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setVerifyPreview({ item, kindLabel: cat.title, ver })}
+                                          className="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded-md bg-muted hover:bg-accent text-foreground text-[11px]"
+                                        >
+                                          <Play className="w-3 h-3 text-info" />
+                                          看验证片
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={isRunning}
+                                        onClick={() => handleVerifyStyleItem(cat.key as any, item)}
+                                        className="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded-md border border-border bg-background hover:bg-muted text-foreground text-[11px] font-medium disabled:opacity-40"
+                                      >
+                                        <ShieldCheck className="w-3 h-3 text-success" />
+                                        参考验证
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <span
-                                className={`text-[11px] px-1.5 py-0.5 rounded ${
-                                  item.builtin ? 'bg-muted text-muted-foreground' : 'bg-foreground/8 text-foreground'
-                                }`}
-                              >
-                                {item.builtin ? '内置' : '自定义'}
-                              </span>
-                              {!item.builtin && (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    await api.deleteCustomPreset(cat.key, item.id)
-                                    onToast(`已删除预设：${item.name}`)
-                                    await onRefreshAll()
-                                  }}
-                                  title="删除该自定义卡片"
-                                  className="cursor-pointer text-muted-foreground hover:text-danger"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                          <p className="text-xs text-muted-foreground leading-relaxed line-clamp-3">{item.prompt}</p>
-                        </div>
-                      ))}
-                    </div>
+                          )
+                        })}
+                      </div>
+                    )}
                   </div>
                 )
               })}
+
+              {verifyPreview && (
+                <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
+                  <div className="w-full max-w-3xl max-h-[88vh] rounded-2xl bg-card border border-border overflow-hidden shadow-2xl flex flex-col">
+                    <div className="px-5 py-3.5 border-b border-border flex items-center justify-between gap-2">
+                      <div className="text-sm font-semibold text-foreground flex items-center gap-2 truncate">
+                        <Film className="w-4 h-4 text-info shrink-0" />
+                        <span className="truncate">
+                          {verifyPreview.kindLabel}参考验证结果：{verifyPreview.item.name}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setVerifyPreview(null)}
+                        className="cursor-pointer p-1 rounded-lg hover:bg-muted text-muted-foreground"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-mono text-muted-foreground">
+                          验证引擎：{verifyPreview.ver.video_model || '-'} · 时间：{verifyPreview.ver.verified_at || '-'}
+                        </span>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full font-medium border ${
+                            verifyPreview.ver.status === 'passed'
+                              ? 'bg-success/10 text-success border-success/25'
+                              : 'bg-danger/10 text-danger border-danger/25'
+                          }`}
+                        >
+                          {verifyPreview.ver.status === 'passed' ? '本地视觉 QA 通过 (PASS)' : '本地视觉 QA 未通过'}
+                        </span>
+                      </div>
+                      {verifyPreview.ver.summary_zh && (
+                        <div className="rounded-xl bg-background border border-border p-3 text-foreground leading-relaxed">
+                          {verifyPreview.ver.summary_zh}
+                        </div>
+                      )}
+                      {verifyPreview.ver.scores && Object.keys(verifyPreview.ver.scores).length > 0 && (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px]">
+                          {Object.entries(verifyPreview.ver.scores).map(([g, v]) => (
+                            <div key={g} className="px-2.5 py-1.5 rounded-lg bg-muted border border-border">
+                              <span className="font-mono font-semibold mr-1.5">{g}:</span>
+                              <span className={String(v).toUpperCase().startsWith('PASS') ? 'text-success' : 'text-danger'}>{v}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex items-start gap-4 flex-wrap">
+                        {verifyPreview.ver.video_url && (
+                          <video src={verifyPreview.ver.video_url} controls playsInline className="w-48 rounded-xl bg-black border border-border" />
+                        )}
+                        {verifyPreview.ver.qa_sheet_url && (
+                          <img
+                            src={verifyPreview.ver.qa_sheet_url}
+                            alt="2fps QA 拼图"
+                            className="flex-1 min-w-[240px] max-h-64 object-contain rounded-xl bg-black border border-border"
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )
         })()}

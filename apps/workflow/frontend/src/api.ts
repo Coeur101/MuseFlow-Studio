@@ -7,6 +7,7 @@ import type {
   ExpressionMotionCombo,
   ExpressionMotionItem,
   ExpressionMotionSynthesis,
+  ExtractedViralAssets,
   GachaBatch,
   LegacyJob,
   MuseCloudDoc,
@@ -14,6 +15,7 @@ import type {
   OutputAsset,
   PitfallEntry,
   PoseGalleryItem,
+  PresetVerificationRun,
   PromptTemplatesBundle,
   SettingsConfig,
   StylePresetsBundle,
@@ -272,6 +274,13 @@ export const api = {
     ),
 
   // Viral Reference Library (Candidates)
+  prepareRemix: (id: string) => req<{ ok: boolean }>(
+    '/api/candidates/' + encodeURIComponent(id) + '/prepare-remix', { method: 'POST', body: '{}' }),
+  discoverCandidates: (topic: string) => req<{ links_found: number; added_count: number }>(
+    '/api/candidates/sync-muse', { method: 'POST', body: JSON.stringify({
+      discovery: true,
+      prompt: '请查找近七天抖音高赞视频，主题为「' + topic + '」。按点赞数降序，最多返回 5 条可核实的公开视频。每行列出标题、作者、点赞量和完整抖音作品链接。没有可靠链接就返回空，不编造链接或数据。'
+    }) }),
   listCandidates: () => req<{ candidates: Candidate[]; last_muse_sync: any }>('/api/candidates'),
   submitLinks: (text: string) =>
     req<{ ok: boolean; added_count: number }>('/api/candidates', {
@@ -300,6 +309,46 @@ export const api = {
       `/api/candidates/${encodeURIComponent(id)}/analyze`,
       { method: 'POST', body: JSON.stringify({ force }) },
     ),
+  extractCandidateAssets: (
+    id: string,
+    body?: {
+      force?: boolean
+      include?: string[]
+      auto_verify?: boolean
+      verify_model?: string
+      character_id?: string
+      dry_run?: boolean
+    },
+  ) =>
+    req<{
+      ok: boolean
+      cached: boolean
+      extracted: ExtractedViralAssets
+      presets: StylePresetsBundle
+      verification?: PresetVerificationRun | null
+    }>(`/api/candidates/${encodeURIComponent(id)}/extract-assets`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  verifyPresets: (body: {
+    items?: { kind: string; id: string }[]
+    candidate_id?: string
+    character_id?: string
+    video_model?: string
+    video_resolution?: string
+    duration?: number
+    aspect_ratio?: string
+    use_motion_video?: boolean
+    dry_run?: boolean
+  }) =>
+    req<{ ok: boolean; verification: PresetVerificationRun; presets: StylePresetsBundle }>('/api/presets/verify', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listPresetVerifications: () =>
+    req<{ ok: boolean; verifications: PresetVerificationRun[] }>('/api/presets/verifications'),
+  getPresetVerification: (id: string) =>
+    req<{ ok: boolean; verification: PresetVerificationRun }>(`/api/presets/verifications/${encodeURIComponent(id)}`),
 
   // Muse Cloud Docs & Videos
   listMuseDocs: (refresh = false) =>

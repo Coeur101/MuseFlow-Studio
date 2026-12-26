@@ -167,7 +167,7 @@ export function FinishedLibraryView({
           outputs.length === 0 ? (
             <div className="h-64 flex flex-col items-center justify-center text-center space-y-2 text-muted-foreground">
               <ShieldCheck className="w-10 h-10 text-success" />
-              <div className="text-sm font-medium text-foreground">尚无通过本地模型 QA 的已封装成品</div>
+              <div className="text-sm font-medium text-foreground">暂无已验收成片</div>
               <div className="text-xs text-muted-foreground max-w-md">
                 运行工作流或从云端送检，六项验收通过后自动入库。
               </div>
@@ -318,7 +318,7 @@ export function FinishedLibraryView({
                       ) : (
                         <ShieldCheck className="w-3 h-3" />
                       )}
-                      一键模型验收
+                      开始验收
                     </button>
                   </div>
                 </div>

@@ -5,7 +5,6 @@ import {
   Bot,
   Check,
   CheckCircle2,
-  ChevronDown,
   Film,
   Grid2x2,
   Image as ImageIcon,
@@ -24,7 +23,6 @@ import {
   Square,
   Trash2,
   Upload,
-  Wand2,
   Workflow,
   X,
   XCircle,
@@ -46,6 +44,8 @@ import { ExpressionMotionPicker } from './ExpressionMotionPicker'
 import { PoseGalleryPicker } from './PoseGalleryPicker'
 
 interface Props {
+  initialCandidateId: string
+  onBrowse: () => void
   candidates: Candidate[]
   characters: CharacterModel[]
   clis: CliInfo[]
@@ -74,10 +74,9 @@ const CARD_STAGES = [
 ] as const
 
 const QUICK_CHATS = [
-  '用爆款库最新视频纯净换脸复刻，自然松弛一点，自动抽 2 张',
-  '按清纯甜妹居家手势舞风格做同类二创，配针织百褶裙和可爱正面姿势，抽 2 张',
-  '先帮我找国风汉服穿搭和优雅站姿参考图，我挑完再开跑',
-  '模仿当前爆款的节奏热度，做 2 条元气女团短裙风同类原创抽卡',
+  '参考所选视频的节奏，改写开场和收尾',
+  '保留人物，换成自然光的街头穿搭',
+  '用近景和眼神变化做一条手势舞',
 ]
 
 function stageOrder(status: GachaCard['status']): number {
@@ -102,6 +101,8 @@ function stageOrder(status: GachaCard['status']): number {
 }
 
 export function AutoStudioView({
+  initialCandidateId,
+  onBrowse,
   candidates,
   characters,
   clis,
@@ -126,11 +127,11 @@ export function AutoStudioView({
     [candidates],
   )
 
-  const [leftTab, setLeftTab] = useState<'chat' | 'motions' | 'gallery' | 'form'>('chat')
+  const [leftTab, setLeftTab] = useState<'chat' | 'motions' | 'gallery' | 'form'>(initialCandidateId ? 'form' : 'chat')
 
   // Shared context across chat / motions / gallery / quick form
-  const [characterId, setCharacterId] = useState<string>('default_base_face')
-  const [candidateId, setCandidateId] = useState<string>('')
+  const [characterId, setCharacterId] = useState<string>(() => characters[0]?.id || 'default_base_face')
+  const [candidateId, setCandidateId] = useState(initialCandidateId)
   const [pinnedCostumes, setPinnedCostumes] = useState<PoseGalleryItem[]>([])
   const [pinnedPoses, setPinnedPoses] = useState<PoseGalleryItem[]>([])
   const [pinnedMotions, setPinnedMotions] = useState<ExpressionMotionItem[]>([])
@@ -141,12 +142,11 @@ export function AutoStudioView({
   const [autoLaunch, setAutoLaunch] = useState(false)
   const [useCli, setUseCli] = useState(true)
   const [sendingChat, setSendingChat] = useState(false)
-  const [galleryStats, setGalleryStats] = useState<{ costume: number; pose: number } | null>(null)
   const [previewCandOpen, setPreviewCandOpen] = useState(false)
   const chatBottomRef = useRef<HTMLDivElement | null>(null)
 
   // Quick Form state
-  const [mode, setMode] = useState<'exact_replica' | 'similar_type'>('exact_replica')
+  const [mode, setMode] = useState<'exact_replica' | 'similar_type'>('similar_type')
   const [faceOnly, setFaceOnly] = useState<boolean>(true)
   const [douyinUrl, setDouyinUrl] = useState<string>('')
   const [idea, setIdea] = useState<string>('')
@@ -167,7 +167,7 @@ export function AutoStudioView({
   const [uploadingVideo, setUploadingVideo] = useState(false)
   const [selectingKey, setSelectingKey] = useState<string>('')
   const [redrawingKey, setRedrawingKey] = useState<string>('')
-  const [activeBatchId, setActiveBatchId] = useState<string>('')
+  const [activeBatchId, setActiveBatchId] = useState(initialCandidateId ? 'preview' : '')
 
   const faceUploadRef = useRef<HTMLInputElement | null>(null)
   const localVideoRef = useRef<HTMLInputElement | null>(null)
@@ -175,17 +175,24 @@ export function AutoStudioView({
   // Load director chat history & gallery stats on mount
   useEffect(() => {
     api.getDirectorHistory().then((r) => setMessages(r.messages || [])).catch(() => {})
-    api.poseGalleryStats().then((r) => setGalleryStats(r.stats || null)).catch(() => {})
   }, [])
 
   useEffect(() => {
     if (leftTab === 'chat') {
-      chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+      const history = chatBottomRef.current?.parentElement
+      if (history) history.scrollTop = history.scrollHeight
     }
   }, [messages.length, leftTab])
 
+  const charInitializedRef = useRef(false)
   useEffect(() => {
-    if (characters.length && !characters.some((c) => c.id === characterId)) {
+    if (!characters.length) return
+    if (!charInitializedRef.current) {
+      charInitializedRef.current = true
+      setCharacterId(characters[0].id)
+      return
+    }
+    if (characterId && !characters.some((c) => c.id === characterId)) {
       setCharacterId(characters[0].id)
     }
   }, [characters, characterId])
@@ -203,7 +210,7 @@ export function AutoStudioView({
   }, [batches, activeBatchId])
 
   const activeBatch = useMemo(
-    () => batches.find((b) => b.id === activeBatchId) || batches[0] || null,
+    () => activeBatchId === 'preview' ? null : batches.find((b) => b.id === activeBatchId) || batches[0] || null,
     [batches, activeBatchId],
   )
 
@@ -225,8 +232,10 @@ export function AutoStudioView({
     return () => window.clearInterval(timer)
   }, [hasRunningBatch, onBatchesChange])
 
-  const selectedChar = characters.find((c) => c.id === characterId) || characters[0]
+  const selectedChar = characters.find((c) => c.id === characterId)
   const selectedCand = candidates.find((c) => c.id === candidateId)
+  const analysis = selectedCand?.breakdown?.analysis
+  const references = selectedCand?.extracted_assets?.items
 
   const toggleCostume = (item: PoseGalleryItem) => {
     setPinnedCostumes((prev) =>
@@ -325,15 +334,15 @@ export function AutoStudioView({
         onBatchesChange([res.batch, ...batches.filter((b) => b.id !== res.batch!.id)])
         setActiveBatchId(res.batch.id)
         onToast(
-          `AI 已先创建工作流「${res.workflow?.name || res.batch.workflow_name || '自动工作流'}」并一键跑通 ${res.batch.count} 张抽卡`,
+          `已启动 ${res.batch.count} 条视频`,
         )
       } else if (res.workflow && !res.launch_error) {
-        onToast(`AI 已创建工作流「${res.workflow.name}」，可点「一键跑通」或进画布微调`)
+        onToast(`已保存「${res.workflow.name}」`)
       } else if (res.launch_error) {
         onToast(res.launch_error, true)
       }
     } catch (err: any) {
-      onToast(err.message || 'AI 导演编排失败', true)
+      onToast(err.message || '创建失败', true)
     } finally {
       setSendingChat(false)
     }
@@ -386,9 +395,9 @@ export function AutoStudioView({
       }
       onBatchesChange([batch, ...batches.filter((b) => b.id !== batch.id)])
       setActiveBatchId(batch.id)
-      onToast(`已基于工作流「${batch.workflow_name || msg.workflow_name || 'AI工作流'}」一键跑通 ${batch.count} 张抽卡`)
+      onToast(`已启动 ${batch.count} 条视频`)
     } catch (err: any) {
-      onToast(err.message || '一键跑通抽卡失败', true)
+      onToast(err.message || '启动失败', true)
     } finally {
       setSubmitting(false)
     }
@@ -428,6 +437,15 @@ export function AutoStudioView({
       overrides.action_label = actObj.tag || actObj.name
     }
 
+    for (const [key, item] of Object.entries({
+      outfit: outfitObj, background: bgObj, makeup: makeupObj, expression: exprObj, action: actObj,
+    })) {
+      if (!item || !overrides[key]) continue
+      const multi = key === 'expression' || key === 'action'
+      overrides[key + '_label'] = item.name
+      overrides[key + (multi ? '_preset_ids' : '_preset_id')] = multi ? [item.id] : item.id
+      overrides[key + '_source'] = item.source_type === 'douyin_viral' ? 'viral_extract' : 'preset'
+    }
     setSubmitting(true)
     try {
       const rawDur =
@@ -450,7 +468,7 @@ export function AutoStudioView({
         natural_vivacity: naturalVivacity,
         vivacity_level: vivacityLevel,
         overrides,
-        costume_refs: pinnedCostumes,
+        costume_refs: outfitObj ? [] : pinnedCostumes,
         pose_refs: mode === 'similar_type' ? pinnedPoses : [],
         motion_ids: pinnedMotions.map((m) => m.id),
         cli_provider: activeAgent || 'agy',
@@ -460,9 +478,9 @@ export function AutoStudioView({
       onBatchesChange([res.batch, ...batches.filter((b) => b.id !== res.batch.id)])
       setActiveBatchId(res.batch.id)
       onRefreshWorkflows().catch(() => {})
-      onToast(`已先创建工作流「${res.batch.workflow_name || '自动工作流'}」并一键启动 ${count} 张抽卡`)
+      onToast(`已启动 ${count} 条视频`)
     } catch (err: any) {
-      onToast(err.message || '启动自动抽卡失败', true)
+      onToast(err.message || '启动失败', true)
     } finally {
       setSubmitting(false)
     }
@@ -501,11 +519,11 @@ export function AutoStudioView({
     await api.cancelGachaBatch(batchId)
     const res = await api.listGachaBatches()
     onBatchesChange(res.batches || [])
-    onToast('已停止剩余抽卡任务')
+    onToast('已停止生成任务')
   }
 
   return (
-    <div className="h-full flex flex-col lg:flex-row overflow-hidden bg-background text-foreground">
+    <div className="create-view h-full flex flex-col lg:flex-row overflow-hidden bg-background text-foreground">
       {/* Left Column: AI Chat Director / Pose & Costume Gallery / Quick Form */}
       <aside className="w-full lg:w-[440px] xl:w-[480px] shrink-0 border-b lg:border-b-0 lg:border-r border-border bg-card flex flex-col overflow-hidden">
         {/* Top Mode Switcher */}
@@ -513,7 +531,7 @@ export function AutoStudioView({
           <div className="grid grid-cols-4 gap-1 bg-background p-1 rounded-xl border border-border text-[11px]">
             {(
               [
-                ['chat', 'AI 建流', MessageSquare],
+                ['chat', '对话', MessageSquare],
                 ['motions', '表情动作', Smile],
                 ['gallery', '服装姿势', Shirt],
                 ['form', '极速表单', SlidersHorizontal],
@@ -522,6 +540,7 @@ export function AutoStudioView({
               <button
                 key={k}
                 type="button"
+                aria-pressed={leftTab === k}
                 onClick={() => setLeftTab(k)}
                 className={`cursor-pointer py-1.5 px-1.5 rounded-lg font-medium inline-flex items-center justify-center gap-1 transition-colors ${
                   leftTab === k ? 'bg-foreground text-background' : 'text-muted-foreground hover:text-foreground'
@@ -559,6 +578,7 @@ export function AutoStudioView({
                 title="当前基础人模"
                 className="flex-1 min-w-0 rounded-lg bg-background border border-border px-2 py-1 text-xs truncate"
               >
+                {!selectedChar && <option value="">请选择人物</option>}
                 {characters.map((c) => (
                   <option key={c.id} value={c.id}>
                     人模：{c.name} {c.expression_tiles?.length ? `(${c.expression_tiles.length}格)` : ''}
@@ -597,15 +617,16 @@ export function AutoStudioView({
                 value={candidateId}
                 onChange={(e) => {
                   setCandidateId(e.target.value)
+                  setActiveBatchId("preview")
                   if (e.target.value) setDouyinUrl('')
                 }}
-                title="选择素材库中的参考视频（供 AI 对话建流与抽卡绑定）"
+                title="参考视频"
                 className="flex-1 min-w-0 rounded-lg bg-background border border-border px-2 py-1 text-xs truncate"
               >
                 <option value="">
                   {readyCandidates.length > 0
-                    ? `素材视频：未选（可选 ${readyCandidates.length} 条素材 / 或纯原创）`
-                    : '素材视频：暂无已下载素材（可点右侧传MP4）'}
+                    ? `选择参考视频（${readyCandidates.length}）`
+                    : '可上传参考视频'}
                 </option>
                 {readyCandidates.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -634,7 +655,7 @@ export function AutoStudioView({
               className="cursor-pointer shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-border hover:bg-muted text-[11px]"
             >
               {uploadingVideo ? <Loader2 className="size-3 animate-spin" /> : <Upload className="size-3" />}
-              传MP4
+              上传视频
             </button>
             <input
               ref={localVideoRef}
@@ -663,7 +684,7 @@ export function AutoStudioView({
             <div className="flex items-center gap-1.5 text-[11px]">
               <span className="text-muted-foreground shrink-0 flex items-center gap-1">
                 <Bot className="size-3" />
-                Agent：
+                分析工具
               </span>
               <div className="flex items-center gap-1 overflow-x-auto flex-1">
                 {clis.map((c) => {
@@ -759,25 +780,13 @@ export function AutoStudioView({
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
               {messages.length === 0 ? (
                 <div className="space-y-4 py-2">
-                  <div className="rounded-2xl border border-border bg-background p-4 space-y-2">
-                    <div className="flex items-center gap-2 text-sm font-semibold">
-                      <Bot className="size-4" />
-                      直接告诉我你想拍什么，工作流我来自动搭
-                    </div>
-                    <p className="text-xs text-muted-foreground leading-relaxed">
-                      你可以直接发抖音链接让我做「纯净换脸复刻」，或者说一句想要的感觉做「同类爆款二创」。我会自动从内置图库（
-                      {galleryStats ? `${galleryStats.costume} 套穿搭 / ${galleryStats.pose} 个单人姿势` : '上千套穿搭与姿势图'}
-                      ）挑选参考图并启动多卡自动生成与本地模型 6 关验收。
-                    </p>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-medium text-muted-foreground">试试这样对我说：</div>
+                  <div className="space-y-2">
+                    <h2 className="text-sm font-semibold">创作构思</h2>
                     {QUICK_CHATS.map((q) => (
                       <button
                         key={q}
                         type="button"
-                        onClick={() => handleSendChat(q)}
+                        onClick={() => setChatInput(q)}
                         className="cursor-pointer w-full text-left rounded-xl border border-border bg-background hover:bg-muted px-3 py-2 text-xs text-foreground transition-colors"
                       >
                         {q}
@@ -800,7 +809,7 @@ export function AutoStudioView({
                           {m.ai_picked ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 font-medium">
                               <Sparkles className="size-2.5" />
-                              本地 AI 拆解精选{m.cli_used ? ` · ${m.cli_used}` : ''}
+                              拆解建议{m.cli_used ? ` · ${m.cli_used}` : ''}
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-muted text-muted-foreground border border-border">
@@ -894,7 +903,7 @@ export function AutoStudioView({
                                     onClick={() => setActiveBatchId(m.batch_id!)}
                                     className="cursor-pointer px-2 py-1 rounded-lg border border-info/40 bg-info/10 text-[11px] text-info hover:bg-info/15 font-medium"
                                   >
-                                    查看抽卡
+                                    查看结果
                                   </button>
                                   <button
                                     type="button"
@@ -914,7 +923,7 @@ export function AutoStudioView({
                                   className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-foreground text-background text-[11px] font-medium"
                                 >
                                   <Play className="size-3 fill-current" />
-                                  一键跑通（抽 {m.plan?.count || 2} 张）
+                                  生成 {m.plan?.count || 2} 条
                                 </button>
                               )}
                             </div>
@@ -1019,7 +1028,7 @@ export function AutoStudioView({
                       checked={useCli}
                       onChange={(e) => setUseCli(e.target.checked)}
                     />
-                    <span>本地 Agent 拆解选品</span>
+                    <span>自动选材</span>
                   </label>
                   <label className="flex items-center gap-1.5 cursor-pointer select-none" title="默认关闭：AI 先建工作流并展示绑定素材与节点，由你确认后再点「一键跑通」">
                     <input
@@ -1027,7 +1036,7 @@ export function AutoStudioView({
                       checked={autoLaunch}
                       onChange={(e) => setAutoLaunch(e.target.checked)}
                     />
-                    <span>对话后直接开跑</span>
+                    <span>直接生成（耗额度）</span>
                   </label>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1066,16 +1075,17 @@ export function AutoStudioView({
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault()
                       handleSendChat()
                     }
                   }}
-                  placeholder="先在上方选好人模和素材视频，再说出需求（默认只建工作流不直接扣额度，确认后再点一键跑通）..."
+                  aria-label="创作需求" placeholder="描述人物动作、场景或节奏…"
                   className="flex-1 rounded-xl bg-background border border-border px-3 py-2 text-xs text-foreground resize-none"
                 />
                 <button
                   type="button"
+                  aria-label="发送创作需求"
                   disabled={sendingChat || !chatInput.trim()}
                   onClick={() => handleSendChat()}
                   className="tool primary !h-10 !px-3.5 shrink-0"
@@ -1123,6 +1133,7 @@ export function AutoStudioView({
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
+                  aria-pressed={mode === 'exact_replica'}
                   onClick={() => {
                     setMode('exact_replica')
                     setFaceOnly(true)
@@ -1135,14 +1146,15 @@ export function AutoStudioView({
                 >
                   <div className="text-xs font-semibold flex items-center gap-1.5">
                     <Film className="size-3.5" />
-                    爆款复刻（只换脸）
+                    动作复刻
                   </div>
                   <p className="text-[11px] text-muted-foreground mt-1 leading-relaxed">
-                    保留原片服化道与动作，只换基础人模脸
+                    沿用原片动作
                   </p>
                 </button>
                 <button
                   type="button"
+                  aria-pressed={mode === 'similar_type'}
                   onClick={() => {
                     setMode('similar_type')
                     setFaceOnly(false)
@@ -1158,56 +1170,17 @@ export function AutoStudioView({
                     同类爆款二创
                   </div>
                   <p className="text-[11px] text-muted-foreground mt-1 leading-relaxed">
-                    拆解爆款热度公式，融合图库服装/姿势出原创抽卡
+                    重写分镜与动作
                   </p>
                 </button>
               </div>
 
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs text-muted-foreground">
-                    {mode === 'exact_replica' ? '参考爆款视频（必填）' : '对标爆款参考（可选）'}
-                  </label>
-                  <button
-                    type="button"
-                    disabled={uploadingVideo}
-                    onClick={() => localVideoRef.current?.click()}
-                    className="cursor-pointer inline-flex items-center gap-1 text-[11px] text-info hover:underline"
-                  >
-                    {uploadingVideo ? <Loader2 className="size-3 animate-spin" /> : <Upload className="size-3" />}
-                    上传本地 MP4
-                  </button>
-                </div>
-                <input
-                  type="text"
-                  value={douyinUrl}
-                  onChange={(e) => {
-                    setDouyinUrl(e.target.value)
-                    if (e.target.value.trim()) setCandidateId('')
-                  }}
-                  placeholder="粘贴抖音分享链接，启动时自动解析下载..."
-                  className="w-full rounded-xl bg-background border border-border px-3 py-2 text-xs text-foreground"
-                />
-                {readyCandidates.length > 0 && (
-                  <select
-                    value={douyinUrl.trim() ? '' : candidateId}
-                    onChange={(e) => {
-                      setCandidateId(e.target.value)
-                      if (e.target.value) setDouyinUrl('')
-                    }}
-                    className="w-full rounded-xl bg-background border border-border px-3 py-2 text-xs text-foreground"
-                  >
-                    <option value="">
-                      {mode === 'similar_type' ? '-- 不指定参考视频（仅按想法出同类爆款）--' : '-- 从爆款库点选 --'}
-                    </option>
-                    {readyCandidates.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.title.slice(0, 32)} ({c.duration}s)
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
+              {!candidateId && (
+                <input type="text" aria-label="抖音分享链接" value={douyinUrl}
+                  onChange={(event) => setDouyinUrl(event.target.value)}
+                  placeholder="粘贴抖音链接"
+                  className="w-full rounded-lg bg-background border border-border px-3 py-2 text-sm" />
+              )}
 
               {mode === 'exact_replica' ? (
                 <div className="rounded-xl border border-border bg-background p-3 space-y-2 text-xs">
@@ -1217,7 +1190,7 @@ export function AutoStudioView({
                       checked={!faceOnly}
                       onChange={(e) => setFaceOnly(!e.target.checked)}
                     />
-                    <span>防平台查重：同时替换原片服装与背景</span>
+                    <span>更换服装、妆容和背景</span>
                   </label>
                 </div>
               ) : (
@@ -1226,33 +1199,32 @@ export function AutoStudioView({
                     rows={3}
                     value={idea}
                     onChange={(e) => setIdea(e.target.value)}
-                    placeholder="描述你想要的同类型感觉、节奏与画面..."
+                    aria-label="二创要求" placeholder="补充节奏、场景或动作要求…"
                     className="w-full rounded-xl bg-background border border-border px-3 py-2 text-xs"
                   />
                   <details className="rounded-xl border border-border bg-background px-3 py-2 text-xs">
                     <summary className="cursor-pointer font-medium text-muted-foreground flex items-center justify-between">
-                      <span>可选：文字预设覆盖（也可去『服装/姿势库』直接看图选）</span>
-                      <ChevronDown className="size-3.5 shrink-0" />
+                      <span>指定服装、背景、妆容与表演</span>
                     </summary>
                     <div className="pt-2 space-y-1.5">
-                      <select value={pinOutfitId} onChange={(e) => setPinOutfitId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
-                        <option value="">服装：优先图库已选 / AI 自动搭配</option>
+                      <select aria-label="服装" value={pinOutfitId} onChange={(e) => setPinOutfitId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
+                        <option value="">服装：自动搭配</option>
                         {stylePresets.outfits.map((o) => <option key={o.id} value={o.id}>[{o.tag}] {o.name}</option>)}
                       </select>
-                      <select value={pinBgId} onChange={(e) => setPinBgId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
-                        <option value="">背景：AI 自动搭配</option>
+                      <select aria-label="背景" value={pinBgId} onChange={(e) => setPinBgId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
+                        <option value="">背景：自动搭配</option>
                         {stylePresets.backgrounds.map((b) => <option key={b.id} value={b.id}>[{b.tag}] {b.name}</option>)}
                       </select>
-                      <select value={pinMakeupId} onChange={(e) => setPinMakeupId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
-                        <option value="">妆容：AI 自动搭配</option>
+                      <select aria-label="妆容" value={pinMakeupId} onChange={(e) => setPinMakeupId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
+                        <option value="">妆容：自动搭配</option>
                         {stylePresets.makeups.map((m) => <option key={m.id} value={m.id}>[{m.tag}] {m.name}</option>)}
                       </select>
-                      <select value={pinExprId} onChange={(e) => setPinExprId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
-                        <option value="">表情：AI 自动搭配</option>
+                      <select aria-label="表情" value={pinExprId} onChange={(e) => setPinExprId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
+                        <option value="">表情：自动搭配</option>
                         {stylePresets.expressions.map((x) => <option key={x.id} value={x.id}>[{x.tag}] {x.name}</option>)}
                       </select>
-                      <select value={pinActionId} onChange={(e) => setPinActionId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
-                        <option value="">动作：AI 自动搭配</option>
+                      <select aria-label="动作" value={pinActionId} onChange={(e) => setPinActionId(e.target.value)} className="w-full rounded-lg bg-card border border-border px-2 py-1.5 text-xs">
+                        <option value="">动作：自动搭配</option>
                         {stylePresets.actions.map((a) => <option key={a.id} value={a.id}>[{a.tag}] {a.name}</option>)}
                       </select>
                     </div>
@@ -1263,7 +1235,7 @@ export function AutoStudioView({
               <div className="rounded-xl border border-border bg-background px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
                 <label className="flex items-center gap-2 cursor-pointer font-medium">
                   <input type="checkbox" checked={naturalVivacity} onChange={(e) => setNaturalVivacity(e.target.checked)} />
-                  <span>解除僵硬 · 自然神态</span>
+                  <span>自然神态</span>
                 </label>
                 {naturalVivacity && (
                   <div className="flex items-center gap-1">
@@ -1271,7 +1243,7 @@ export function AutoStudioView({
                       <button
                         key={lvl}
                         type="button"
-                        onClick={() => setVivacityLevel(lvl)}
+                        aria-pressed={vivacityLevel === lvl} onClick={() => setVivacityLevel(lvl)}
                         className={`cursor-pointer px-2 py-0.5 rounded text-[11px] border ${
                           vivacityLevel === lvl ? 'bg-foreground text-background border-foreground' : 'border-border text-muted-foreground'
                         }`}
@@ -1288,12 +1260,12 @@ export function AutoStudioView({
                   <button
                     key={n}
                     type="button"
-                    onClick={() => setCount(n)}
+                    aria-pressed={count === n} onClick={() => setCount(n)}
                     className={`cursor-pointer py-2 rounded-xl border text-xs font-medium ${
                       count === n ? 'bg-foreground text-background border-foreground' : 'bg-background border-border text-muted-foreground'
                     }`}
                   >
-                    抽 {n} 张
+                    {n} 条
                   </button>
                 ))}
               </div>
@@ -1304,7 +1276,7 @@ export function AutoStudioView({
                   <button
                     key={val}
                     type="button"
-                    onClick={() => setDurationChoice(Number(val))}
+                    aria-pressed={durationChoice === Number(val)} onClick={() => setDurationChoice(Number(val))}
                     className={`cursor-pointer px-2.5 py-1 rounded-lg border text-xs ${
                       durationChoice === Number(val) ? 'bg-muted border-foreground font-medium' : 'bg-background border-border text-muted-foreground'
                     }`}
@@ -1323,7 +1295,7 @@ export function AutoStudioView({
                 className="tool primary w-full !h-11 text-sm font-semibold"
               >
                 {submitting ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4 fill-current" />}
-                一键全自动开始抽卡（{count} 张）
+                生成 {count} 条视频
               </button>
             </div>
           </>
@@ -1334,9 +1306,10 @@ export function AutoStudioView({
       <section className="flex-1 min-w-0 flex flex-col overflow-hidden bg-background">
         <div className="shrink-0 px-5 py-3 border-b border-border bg-card/60 flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2 min-w-0 overflow-x-auto">
-            <span className="text-xs font-semibold text-muted-foreground shrink-0">抽卡批次：</span>
+            <span className="text-xs font-semibold text-muted-foreground shrink-0">生成记录</span>
+            {batches.length > 0 && <button className="tool outlined" onClick={() => setActiveBatchId("preview")}>参考片</button>}
             {batches.length === 0 ? (
-              <span className="text-xs text-muted-foreground">在左侧和 AI 对话或选好服装/姿势，自动在此铺开抽卡结果</span>
+              <span className="text-xs text-muted-foreground">暂无记录</span>
             ) : (
               batches.slice(0, 8).map((b) => {
                 const active = b.id === activeBatch?.id
@@ -1370,36 +1343,58 @@ export function AutoStudioView({
               className="tool stop !h-8 text-xs shrink-0"
             >
               <Square className="size-3 fill-current" />
-              停止剩余抽卡
+              停止生成
             </button>
           )}
         </div>
 
         <div className="flex-1 overflow-y-auto p-5">
           {!activeBatch ? (
-            <div className="max-w-3xl mx-auto py-12 space-y-6">
-              <div className="text-center space-y-2">
-                <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-muted border border-border">
-                  <Wand2 className="size-6" />
-                </div>
-                <h2 className="text-xl font-semibold">和 AI 对话自动搭建工作流 · 看图挑穿搭姿势 · 抽卡选片</h2>
-                <p className="text-sm text-muted-foreground max-w-xl mx-auto">
-                  无需手动拖节点连线。在左侧直接和 AI 说出你的想法，或去「服装 / 姿势库」直接看图点选心仪穿搭与动作机位，系统自动完成写词、生成抽卡与本地模型 6 关严格验收。
-                </p>
+            <div className="reference-stage">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-lg font-semibold">{selectedCand ? '参考片' : '从一条视频开始'}</h2>
+                <button className="tool outlined" onClick={onBrowse}><Film />{selectedCand ? '换片' : '去选片'}</button>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-                {[
-                  ['01 对话建流', 'AI 先为你创建并保存完整一等工作流（含人模、写词、6关QA与封装）'],
-                  ['02 一键跑通抽卡', '所有抽卡均严格基于该工作流执行，也可随时进画布微调节点再跑'],
-                  ['03 模型强制验收', '每张抽卡自动由本地 CLI 逐帧审查 6 关，严防脸型跑偏与僵硬假笑'],
-                  ['04 选定定稿入库', '在右侧播放对比过审视频，点击满意的一条自动封装 iPhone 18 Pro 元数据'],
-                ].map(([t, desc]) => (
-                  <div key={t} className="rounded-2xl border border-border bg-card p-4 space-y-1.5">
-                    <div className="font-semibold text-foreground">{t}</div>
-                    <p className="text-muted-foreground leading-relaxed">{desc}</p>
+              {selectedCand ? (
+                <>
+                  <div className="reference-detail">
+                    <video aria-label="参考片预览" controls preload="metadata" playsInline src={selectedCand.video_url} />
+                    <div className="min-w-0 space-y-4">
+                      <h3 className="font-semibold text-base break-words">{selectedCand.title}</h3>
+                      <p className="text-muted-foreground">{selectedCand.author} · {selectedCand.duration}s · {selectedCand.resolution}</p>
+                      {analysis && <p>{analysis.camera_cinematography?.camera_movements} · {analysis.camera_cinematography?.lighting_and_color}</p>}
+                      {references && Object.entries(references).map(([key, item]) => item && (
+                        <div key={key} className="flex gap-3 items-center">
+                          {item.ref_image_url && <img src={item.ref_image_url} alt="" className="w-9 h-11 rounded object-cover" />}
+                          <span className="text-muted-foreground shrink-0">{({outfits:'服装', makeups:'妆容', expressions:'表情', actions:'动作'} as Record<string,string>)[key]}</span>
+                          <span>{item.name}{item.verification?.status === 'failed' && '（未通过）'}</span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                ))}
-              </div>
+                  {analysis?.shot_script?.map((shot, i) => (
+                    <div className="shot-line" key={i}>
+                      <time>{shot.time_range}</time>
+                      <div><b>{shot.framing_angle} · {shot.camera_move_transition}</b><p>{shot.visual_action}</p></div>
+                    </div>
+                  ))}
+                </>
+              ) : readyCandidates.length ? (
+                <div className="grid grid-cols-2 xl:grid-cols-3 gap-4">
+                  {readyCandidates.slice(0, 6).map(c => (
+                    <button key={c.id} className="text-left min-w-0" onClick={() => {
+                      setCandidateId(c.id)
+                      setDouyinUrl('')
+                      setLeftTab('form')
+                      setMode('similar_type')
+                    }}>
+                      <video muted preload="metadata" src={c.video_url} className="aspect-[4/5] w-full object-cover rounded-lg bg-muted" />
+                      <span className="block truncate mt-2">{c.title}</span>
+                      <span className="text-muted-foreground">{c.duration}s · {c.breakdown?.analysis ? '已拆解' : '待拆解'}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : <p className="text-muted-foreground">导入抖音视频，或直接写下创作想法。</p>}
             </div>
           ) : (
             <div className="space-y-4 max-w-7xl mx-auto">
@@ -1585,7 +1580,7 @@ export function AutoStudioView({
                             ) : (
                               <p className="text-xs text-muted-foreground text-center py-2">
                                 {card.status === 'queued'
-                                  ? '排队等待上一张抽卡完成后自动执行（避免抢占 Muse 并发额度）'
+                                  ? '等待上一条完成'
                                   : card.stage_label}
                               </p>
                             )}
@@ -1597,7 +1592,7 @@ export function AutoStudioView({
                             <div className="flex items-center justify-between gap-2 text-xs">
                               <span className="font-semibold flex items-center gap-1.5">
                                 <ShieldCheck className={`size-3.5 ${card.status === 'passed' ? 'text-success' : 'text-danger'}`} />
-                                本地模型强制验收报告
+                                画面验收
                               </span>
                               {card.qa_sheet_url && (
                                 <button
@@ -1606,7 +1601,7 @@ export function AutoStudioView({
                                   className="cursor-pointer inline-flex items-center gap-1 text-[11px] text-info hover:underline"
                                 >
                                   <ImageIcon className="size-3" />
-                                  查看 2fps 拼图
+                                  查看抽帧
                                 </button>
                               )}
                             </div>
@@ -1624,11 +1619,19 @@ export function AutoStudioView({
                                         : 'bg-danger/10 text-danger border-danger/30'
                                     }`}
                                   >
-                                    {g}
+                                    {['人物', '构图', '妆造', '动作', '画质', '形体'][Number(g.slice(-1)) - 1]}
+                                    <span className="sr-only">{ok ? '通过' : '未通过'}</span>
                                   </span>
                                 )
                               })}
                             </div>
+                            {card.qa.similarity && (
+                              <p className="text-xs text-muted-foreground">
+                                本地查重 · 对比 {card.qa.similarity.checked} 条
+                                {card.qa.similarity.checked > 0 && ' · 最多相近 ' + card.qa.similarity.matched + ' 帧'}
+                                {card.qa.similarity.skipped > 0 && ' · 跳过 ' + card.qa.similarity.skipped + ' 条'}
+                              </p>
+                            )}
                             {card.qa.summary_zh && (
                               <p className="text-xs text-muted-foreground leading-relaxed">{card.qa.summary_zh}</p>
                             )}
@@ -1645,7 +1648,7 @@ export function AutoStudioView({
                         {(card.prompt || card.logs.length > 0) && (
                           <details className="rounded-xl border border-border bg-background px-3 py-2 text-xs">
                             <summary className="cursor-pointer text-muted-foreground hover:text-foreground font-medium">
-                              查看 AI 提示词与实时运行日志
+                              提示词与日志
                             </summary>
                             <div className="pt-2 space-y-2">
                               {card.type_breakdown_zh && (

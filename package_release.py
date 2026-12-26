@@ -7,7 +7,7 @@ root = Path(__file__).resolve().parent
 files = set()
 for pattern in (
     "README.md", ".gitignore", "requirements.txt", "launch.py", "start.bat", "start.sh",
-    "package_release.py", "tests/*.py", "apps/api/*.py", "apps/api/LICENSE",
+    "package_release.py", "daily_report.py", "tests/*.py", "apps/api/*.py", "apps/api/LICENSE",
     "apps/api/version.json", "apps/api/admin.html", "apps/api/providers/*.py",
     "apps/api/extension/**/*", "apps/workflow/server.py", "apps/workflow/core/*.py", "apps/workflow/plugins/*.py",
     "apps/workflow/frontend/package*.json", "apps/workflow/frontend/tsconfig.json",

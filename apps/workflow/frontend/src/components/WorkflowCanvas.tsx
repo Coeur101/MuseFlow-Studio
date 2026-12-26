@@ -471,10 +471,10 @@ function WorkflowCanvasInner(props: CanvasProps) {
             <button
               type="button"
               className="tool outlined"
-              title="基于当前工作流一键抽卡（自动生成 2 张并由本地模型 6 关验收）"
+              title="生成并验收两条视频"
               onClick={() => onGachaWorkflow(2)}
             >
-              <Wand2 className="size-4" />一键抽卡
+              <Wand2 className="size-4" />生成两条
             </button>
           )}
           {isRunning ? (
